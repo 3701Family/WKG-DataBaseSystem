@@ -71,6 +71,7 @@ from db_service.sql.lexer import tokenize
 from db_service.sql.parser import parse_expression
 from db_service.sql.planner import IndexScanPlan, Planner
 from db_service.sql.nodes import (
+    CheckConstraint,
     CreateIndexStmt,
     CreateTableStmt,
     CreateViewStmt,

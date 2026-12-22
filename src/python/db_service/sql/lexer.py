@@ -208,6 +208,86 @@ def split_statements(sql: str) -> list[list[Token]]:
     return statements
 
 
+def _split_raw_chunks(sql: str) -> list[str]:
+    """Split on semicolons outside strings, quoted identifiers and comments.
+
+    The splitter is deliberately tolerant: an unterminated string/comment is
+    left in the final chunk so the real lexer reports the syntax error at the
+    correct non-empty statement index.
+    """
+
+    chunks: list[str] = []
+    start = 0
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == ";":
+            chunks.append(sql[start:i])
+            start = i + 1
+            i += 1
+            continue
+        i += 1
+    chunks.append(sql[start:])
+    return chunks
+
+
+def split_statements_reporting(
+    sql: str,
+) -> tuple[list[list[Token]], SqlError | None, int | None]:
+    """Split a script while reporting the non-empty index of a lexer error."""
+
+    statements: list[list[Token]] = []
+    for chunk in _split_raw_chunks(sql):
+        try:
+            tokens = tokenize(chunk)
+        except SqlError as exc:
+            return statements, exc, len(statements)
+        if tokens:
+            statements.append(tokens)
+    return statements, None, None
+
+
 def tokens_to_sql(tokens: list[Token]) -> str:
     """Reconstruct a semantically equivalent SQL fragment from tokens."""
 

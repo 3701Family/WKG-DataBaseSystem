@@ -1173,7 +1173,7 @@ class Parser:
             if self.match_punct("."):
                 raise _unsupported("schema-qualified table names are not supported")
             ref_columns = None
-            if self.match_punct("("):
+            if self.is_punct("("):
                 ref_columns = self._parse_name_list()
             self._parse_reference_actions()
             return ForeignKeyConstraint(name, columns, ref_table, ref_columns)
