@@ -128,7 +128,7 @@ class DatabaseService:
             "alter_table": True,
             "sequences": True,
             "triggers": False,
-            "functions": False,
+            "functions": True,
             "auth": True,
             "privileges": True,
             "column_privileges": True,

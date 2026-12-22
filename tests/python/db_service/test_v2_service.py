@@ -271,3 +271,17 @@ def test_v2_nonrecursive_cte(v2):
         "SELECT id FROM y",
     )
     assert status == 200 and result["rows"] == [[1]]
+
+
+def test_v2_sql_scalar_function(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(
+        admin,
+        "CREATE FUNCTION add1(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + 1'",
+    )[0] == 200
+    status, result = client.execute(admin, "SELECT add1(4)")
+    assert status == 200 and result["rows"] == [[5]]
+    assert client.execute(admin, "DROP FUNCTION add1")[0] == 200
+    status, error = client.execute(admin, "SELECT add1(4)")
+    assert status == 400 and error["error"]["sqlstate"] == "42883"
