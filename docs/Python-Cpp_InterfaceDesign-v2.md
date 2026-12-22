@@ -386,10 +386,6 @@ class Engine:
 
 ### 5.4 checkpoint（可选能力）
 
-> 当前实现说明：API v2 采用全量快照原子提交：临时快照 `fsync`/`FlushFileBuffers` → 原子替换 →
-> 目录同步；恢复时读取最后一份完整快照并清理未完成的临时快照。这是本契约允许的“影子页/等价方案”，
-> 不是独立 WAL；`checkpoint()` 重写已提交快照，`crash_recovery` 声明的断电安全语义由该方案提供。
-
 - 若声明 `"checkpoint"`，`Engine.checkpoint()` 必须刷新所有已提交脏页/索引/WAL、原子写入并 fsync
   持久化 checkpoint 元数据，之后才可安全截断/回收已被 checkpoint 覆盖的 WAL。崩溃发生在 checkpoint
   任意阶段都必须能在下次 open 恢复；只截断已确认持久且不再需要的日志。

@@ -29,6 +29,7 @@ class Config:
     tls_key_file: str | None = None
     column_keys: dict[str, str] = field(default_factory=dict)
     storage_encryption_required: bool = False
+    storage_encryption_key: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host:
@@ -67,6 +68,11 @@ class Config:
             raise ValueError("tls_cert_file and tls_key_file must be set together")
         if not isinstance(self.column_keys, dict):
             raise ValueError("column_keys must be a dict of name -> base64 key")
+        if self.storage_encryption_key is not None and (
+            not isinstance(self.storage_encryption_key, str)
+            or not self.storage_encryption_key
+        ):
+            raise ValueError("storage_encryption_key must be a non-empty base64 string")
 
     def limits_payload(self) -> dict:
         return {

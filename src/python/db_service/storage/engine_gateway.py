@@ -76,9 +76,6 @@ class EngineGateway:
     def is_encrypted(self) -> bool:
         return bool(self._engine.is_encrypted)
 
-    def checkpoint(self) -> None:
-        self._run("checkpoint", lambda: self._engine.checkpoint())
-
     @property
     def handles(self) -> HandleRegistry:
         return self._handles

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import base64
 import threading
 from typing import Any
 
@@ -51,14 +52,29 @@ class DatabaseService:
                 raise RuntimeError("service has already been started")
             gateway: EngineGateway | None = None
             try:
-                if self.config.storage_encryption_required:
+                encryption_key: bytes | None = None
+                if self.config.storage_encryption_key is not None:
+                    try:
+                        encryption_key = base64.b64decode(
+                            self.config.storage_encryption_key.encode("ascii"),
+                            validate=True,
+                        )
+                    except Exception:
+                        raise RuntimeError(
+                            "storage_encryption_key must be valid base64"
+                        ) from None
+                    if len(encryption_key) != 32:
+                        raise RuntimeError(
+                            "storage_encryption_key must decode to exactly 32 bytes"
+                        )
+                elif self.config.storage_encryption_required:
                     raise RuntimeError(
-                        "storage_encryption_required is set but this db_hotpath build "
-                        "does not provide the API v2 storage encryption extension"
+                        "storage_encryption_required is set but no storage_encryption_key was provided"
                     )
                 gateway = EngineGateway.open(
                     str(self.config.data_dir),
                     on_fatal=self._on_gateway_fatal,
+                    encryption_key=encryption_key,
                 )
                 self.gateway = gateway
                 self.recovery_status = gateway.recovery_status
@@ -120,7 +136,9 @@ class DatabaseService:
             "savepoints": True,
             "crash_recovery": "crash_recovery" in engine_caps,
             "column_encryption": bool(provider is not None and provider.enabled),
-            "storage_encryption": False,
+                    "storage_encryption": bool(
+                        self.gateway is not None and self.gateway.is_encrypted
+                    ),
             "backup": False,
         }
 

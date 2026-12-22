@@ -125,6 +125,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME=BASE64",
         help="configure a 32-byte base64 column-encryption key (repeatable)",
     )
+    parser.add_argument(
+        "--storage-encryption-key",
+        default=os.environ.get("WKGDB_STORAGE_ENCRYPTION_KEY"),
+        help="base64 32-byte Engine storage encryption key (or WKGDB_STORAGE_ENCRYPTION_KEY)",
+    )
     return parser
 
 
@@ -153,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             tls_cert_file=args.tls_cert_file,
             tls_key_file=args.tls_key_file,
             column_keys=column_keys,
+            storage_encryption_key=args.storage_encryption_key,
         )
     except ValueError as exc:
         print(f"invalid configuration: {exc}", file=sys.stderr)

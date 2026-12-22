@@ -4,8 +4,9 @@
 服务与协议、会话、SQL 解析/绑定/计划/执行、数据字典、事务流程和结果编码都由
 Python 侧负责。
 
-`db_hotpath` 是本项目使用的 C++ 原生扩展（API v1），只承担性能敏感的底层
-存储与算法：带类型行存储、B+ 树复合键索引和原生多键排序。C++ 不解析 SQL，
+`db_hotpath` 是本项目使用的 C++ 原生扩展（当前实现 API v2，并保留 API v1
+基线），承担性能敏感的底层存储与算法：带类型行存储、B+ 树复合键索引、原生
+多键排序，以及 v2 的 WAL/fsync/崩溃恢复与可选存储透明加密。C++ 不解析 SQL，
 不管理表名、数据字典、会话或业务规则。
 
 相关文档：
@@ -131,6 +132,16 @@ cmake -S . -B ../.build-hotpath -G "Visual Studio 18 2026" -A x64 `
   -DPython_EXECUTABLE="C:/Python314/python.exe"
 cmake --build ../.build-hotpath --config Release --parallel
 ```
+
+当前扩展的 `API_VERSION` 为 `2`，`CAPABILITIES` 包含 `"crash_recovery"` 与
+`"storage_encryption"`：
+
+- `crash_recovery`：提交前写入带校验的 WAL 并完成 fsync/`FlushFileBuffers`，启动时
+  自动恢复并报告 `recovery_status`（`clean`/`recovered`）；尾部不完整帧可丢弃，
+  校验损坏的 WAL 会拒绝打开。
+- `storage_encryption`：`Engine.open(..., encryption_key=<32 字节>)` 使用
+  AES-256-GCM 对 WAL 落盘数据做透明认证加密，并校验错误密钥、目录状态和密文篡改。
+- 当前版本未声明 `"checkpoint"` 能力，WAL 持续追加并由启动恢复扫描。
 
 当前 `db_hotpath` 的 Python 绑定契约测试位于 `tests/python/db_hotpath`，可这样运行：
 
