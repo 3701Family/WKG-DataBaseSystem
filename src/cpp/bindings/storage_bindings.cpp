@@ -38,7 +38,12 @@ py::tuple ids_to_tuple(const std::vector<std::int64_t>& ids) {
     return result;
 }
 
-std::shared_ptr<Engine> python_engine_open(py::str path_object) {
+std::shared_ptr<Engine> python_engine_open(py::str path_object,
+                                           py::object encryption_key_object) {
+    if (!encryption_key_object.is_none()) {
+        fail("INVALID_ARGUMENT",
+             "storage encryption is not supported by this build");
+    }
     Py_ssize_t length = 0;
     const char* data = PyUnicode_AsUTF8AndSize(path_object.ptr(), &length);
     if (data == nullptr) {
@@ -61,6 +66,7 @@ void bind_engine(py::module_& module) {
     py::class_<Engine, std::shared_ptr<Engine>>(
         module, "Engine", "Native storage engine with transactional persistence")
         .def_static("open", &python_engine_open, py::arg("data_dir"),
+                    py::kw_only(), py::arg("encryption_key") = py::none(),
                     "Open or create a data directory")
         .def("close", [](Engine& engine) {
             py::gil_scoped_release release;
@@ -68,6 +74,11 @@ void bind_engine(py::module_& module) {
         })
         .def_property_readonly("is_closed", &Engine::is_closed)
         .def_property_readonly("in_transaction", &Engine::in_transaction)
+        .def_property_readonly("recovery_status",
+                               [](const Engine& engine) {
+                                   return engine.recovery_status();
+                               })
+        .def_property_readonly("is_encrypted", &Engine::is_encrypted)
         .def("begin", &Engine::begin)
         .def("commit", [](Engine& engine) {
             py::gil_scoped_release release;

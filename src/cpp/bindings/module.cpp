@@ -141,7 +141,8 @@ py::tuple py_sort_indices(py::sequence keys, py::sequence fields,
 PYBIND11_MODULE(db_hotpath, module) {
     module.doc() =
         "Native hot-path storage, B+ tree index and sorting for the database";
-    module.attr("API_VERSION") = 1;
+    module.attr("API_VERSION") = 2;
+    module.attr("CAPABILITIES") = py::make_tuple("crash_recovery");
 #ifndef DB_HOTPATH_ENGINE_VERSION
 #define DB_HOTPATH_ENGINE_VERSION "1.0.0"
 #endif
