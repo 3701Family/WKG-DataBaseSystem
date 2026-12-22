@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import TextIO
 
@@ -50,6 +51,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not print the interactive banner",
     )
+    parser.add_argument("--username", default=os.environ.get("WKGDB_USERNAME"), help="v2 login username (or WKGDB_USERNAME)")
+    parser.add_argument("--password", default=os.environ.get("WKGDB_PASSWORD"), help="v2 login password (or WKGDB_PASSWORD)")
+    parser.add_argument(
+        "--protocol",
+        choices=("auto", "v1", "v2"),
+        default="auto",
+        help="auto uses v2 when --username is given, otherwise legacy v1",
+    )
+    parser.add_argument("--legacy-v1", action="store_true", help="force the legacy /api/v1 unauthenticated protocol")
     return parser
 
 
@@ -73,10 +83,24 @@ def main(
     if args.timeout is not None and args.timeout <= 0:
         print("invalid timeout: must be positive", file=err)
         return 2
+    if args.legacy_v1:
+        protocol_version = 1
+    elif args.protocol == "v1":
+        protocol_version = 1
+    elif args.protocol == "v2" or args.username is not None:
+        protocol_version = 2
+    else:
+        protocol_version = 1
+    if protocol_version == 2 and (not args.username or args.password is None):
+        print("v2 requires --username and --password (or WKGDB_USERNAME/WKGDB_PASSWORD)", file=err)
+        return 2
     client = QueryClient(
         args.host,
         args.port,
         timeout=args.timeout,
+        protocol_version=protocol_version,
+        username=args.username,
+        password=args.password,
     )
     shell = WkgShell(
         client,
