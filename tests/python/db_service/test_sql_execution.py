@@ -286,3 +286,161 @@ def test_max_rows_and_decimal_int_encoding(env):
     full2 = env.execute("SELECT v, d FROM nums ORDER BY v", max_rows=2)
     assert full2["rows"][1][0] == "9007199254740992"
     assert full2["truncated"] is False
+
+
+def test_table_level_constraints_and_column_defaults(env):
+    env.execute(
+        "CREATE TABLE parent (a INT, b INT, label TEXT, PRIMARY KEY (a, b))"
+    )
+    env.execute(
+        "CREATE TABLE child (id INT PRIMARY KEY, pa INT, pb INT, "
+        "created TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP, "
+        "local_ts TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP, "
+        "day DATE DEFAULT CURRENT_DATE, n INT DEFAULT 5 + 1, note VARCHAR(8), "
+        "CONSTRAINT fk_child_parent FOREIGN KEY (pa, pb) REFERENCES parent (a, b), "
+        "CONSTRAINT ck_child_n CHECK (n > 0))"
+    )
+    env.execute("INSERT INTO parent VALUES (1, 1, 'x')")
+    row = env.execute(
+        "INSERT INTO child (id, pa, pb) VALUES (1, 1, 1) "
+        "RETURNING created, local_ts, day, n, note"
+    )["rows"][0]
+    assert row[0].endswith("Z") and "T" in row[0]
+    assert "T" in row[1] and not row[1].endswith("Z")
+    assert row[2] == date.today().isoformat()
+    assert row[3] == 6 and row[4] is None
+    with pytest.raises(SqlError) as exc:
+        env.execute("INSERT INTO child (id, pa, pb, n) VALUES (2, 1, 1, 0)")
+    assert exc.value.sqlstate == "23514"
+    with pytest.raises(SqlError) as exc:
+        env.execute("INSERT INTO child (id, pa, pb) VALUES (3, 1, 2)")
+    assert exc.value.sqlstate == "23503"
+    assert env.execute(
+        "UPDATE child SET n = DEFAULT, note = 'ok' WHERE id = 1 RETURNING n, note"
+    )["rows"] == [[6, "ok"]]
+    with pytest.raises(SqlError) as exc:
+        env.execute("INSERT INTO child (id, pa, pb, note) VALUES (4, 1, 1, 'toolongxx')")
+    assert exc.value.sqlstate == "22001"
+
+
+def test_composite_index_prefix_range_and_null_unique_semantics(env):
+    env.execute("CREATE TABLE uq (a INT, b INT, c TEXT, UNIQUE (a, b))")
+    env.execute("INSERT INTO uq VALUES (1, NULL, 'n1'), (1, NULL, 'n2'), (1, 2, 'x')")
+    assert len(env.execute("SELECT * FROM uq")["rows"]) == 3
+    with pytest.raises(SqlError) as exc:
+        env.execute("INSERT INTO uq VALUES (1, 2, 'dup')")
+    assert exc.value.sqlstate == "23505"
+    env.execute("CREATE TABLE comp (a INT, b INT, c TEXT, PRIMARY KEY (a, b))")
+    env.execute("CREATE INDEX idx_comp_c ON comp (c)")
+    env.execute(
+        "INSERT INTO comp VALUES (1, 10, 'x'), (1, 20, 'y'), (2, 10, 'z'), "
+        "(2, 30, 'w'), (3, 40, 'n'), (5, 50, 'q')"
+    )
+    assert env.execute(
+        "SELECT a, b FROM comp WHERE a > 1 AND a < 5 ORDER BY a, b"
+    )["rows"] == [[2, 10], [2, 30], [3, 40]]
+    assert env.execute(
+        "SELECT a, b FROM comp WHERE a BETWEEN 2 AND 3 ORDER BY a, b"
+    )["rows"] == [[2, 10], [2, 30], [3, 40]]
+    assert env.execute(
+        "SELECT a, b FROM comp WHERE a <= 2 AND b IN (10, 30) ORDER BY a, b"
+    )["rows"] == [[1, 10], [2, 10], [2, 30]]
+    assert env.execute(
+        "SELECT a, b FROM comp WHERE b BETWEEN 10 AND 20 ORDER BY a, b"
+    )["rows"] == [[1, 10], [1, 20], [2, 10]]
+    env.execute("CREATE UNIQUE INDEX uq_c ON comp (c)")
+    with pytest.raises(SqlError) as exc:
+        env.execute("INSERT INTO comp VALUES (9, 90, 'x')")
+    assert exc.value.sqlstate == "23505"
+    assert env.execute("SELECT count(*) FROM comp")["rows"] == [[6]]
+    env.execute("DROP INDEX uq_c")
+    env.execute("INSERT INTO comp VALUES (6, 60, 'x')")
+    with pytest.raises(SqlError) as exc:
+        env.execute("CREATE UNIQUE INDEX uq_c ON comp (c)")
+    assert exc.value.sqlstate == "23505"
+    # No partial dictionary/catalog state after a failed unique index build.
+    assert "uq_c" not in env.catalog.indexes
+    assert env.execute("SELECT count(*) FROM comp")["rows"] == [[7]]
+
+
+def test_advanced_expressions_grouping_and_temporal_input(env):
+    env.execute("CREATE TABLE nums (id INT PRIMARY KEY, i INT, d NUMERIC(6,2), b BOOL, s TEXT)")
+    env.execute(
+        "INSERT INTO nums VALUES (1, 7, 1.50, true, 'Alpha'), "
+        "(2, -7, 2.25, false, 'beta'), (3, NULL, NULL, NULL, NULL)"
+    )
+    assert env.execute("SELECT i / 2 AS q, i % 2 AS r FROM nums WHERE id = 2")["rows"] == [[-3, -1]]
+    with pytest.raises(SqlError) as exc:
+        env.execute("SELECT 1 / 0")
+    assert exc.value.sqlstate == "22012"
+    with pytest.raises(SqlError) as exc:
+        env.execute("SELECT 2147483647 + 1")
+    assert exc.value.sqlstate == "22003"
+    assert env.execute(
+        "SELECT b IS TRUE AS t, b IS NOT FALSE AS nf, NOT b AS nb, "
+        "b OR NULL AS o, b AND NULL AS a FROM nums ORDER BY id"
+    )["rows"] == [
+        [True, True, False, True, None],
+        [False, False, True, None, False],
+        [False, True, None, None, None],
+    ]
+    assert env.execute("SELECT id FROM nums WHERE NOT (i > 0) ORDER BY id")["rows"] == [[2]]
+    assert env.execute("SELECT count(*), sum(i), avg(i), min(i), max(i) FROM nums WHERE false")["rows"] == [
+        [0, None, None, None, None]
+    ]
+    assert env.execute(
+        "SELECT s, count(*) AS n FROM nums GROUP BY s HAVING count(*) = 1 ORDER BY s NULLS FIRST"
+    )["rows"] == [[None, 1], ["Alpha", 1], ["beta", 1]]
+    assert env.execute(
+        "SELECT s, count(*) AS n FROM nums GROUP BY s ORDER BY count(*) DESC, s NULLS LAST"
+    )["rows"][-1] == [None, 1]
+    assert env.execute(
+        "SELECT i FROM nums ORDER BY i ASC"
+    )["rows"] == [[-7], [7], [None]]
+    assert env.execute(
+        "SELECT i FROM nums ORDER BY i DESC"
+    )["rows"] == [[None], [7], [-7]]
+    assert env.execute(
+        "SELECT id FROM nums n WHERE EXISTS (SELECT 1 FROM nums n2 WHERE n2.id = n.id + 1) ORDER BY id"
+    )["rows"] == [[1], [2]]
+    assert env.execute(
+        "SELECT id FROM nums n WHERE NOT EXISTS (SELECT 1 FROM nums n2 WHERE n2.id = n.id + 1) ORDER BY id"
+    )["rows"] == [[3]]
+    assert env.execute(
+        "SELECT '2026-01-02 03:04:05'::TIMESTAMP AS ts, "
+        "'2026-01-02 03:04:05+08:00'::TIMESTAMPTZ AS tstz"
+    )["rows"] == [["2026-01-02T03:04:05", "2026-01-01T19:04:05Z"]]
+
+
+def test_reopen_preserves_metadata_rows_indexes_and_views(db_dir):
+    path = os.path.join(db_dir, "data")
+    first = Env(path)
+    try:
+        first.execute("CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE, note TEXT DEFAULT 'n')")
+        first.execute(
+            "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id), "
+            "x NUMERIC(5,2), CHECK (x IS NULL OR x >= 0))"
+        )
+        first.execute("CREATE INDEX idx_c_pid ON c (pid)")
+        first.execute("CREATE VIEW v AS SELECT p.id, p.code, count(c.id) AS cnt "
+                      "FROM p LEFT JOIN c ON p.id = c.pid GROUP BY p.id, p.code")
+        first.execute("INSERT INTO p (id, code) VALUES (1, 'a'), (2, 'b')")
+        first.execute("INSERT INTO c VALUES (1, 1, 1.25), (2, 1, 2.50), (3, 2, NULL)")
+    finally:
+        first.close()
+    second = Env(path)
+    try:
+        assert sorted(second.catalog.tables) == ["c", "p"]
+        assert "v" in second.catalog.views
+        assert "idx_c_pid" in second.catalog.indexes
+        assert second.execute("SELECT * FROM v ORDER BY id")["rows"] == [
+            [1, "a", 2], [2, "b", 1]
+        ]
+        with pytest.raises(SqlError) as exc:
+            second.execute("INSERT INTO c VALUES (4, 99, 1)")
+        assert exc.value.sqlstate == "23503"
+        assert second.execute("SELECT id, note FROM p ORDER BY id")["rows"] == [
+            [1, "n"], [2, "n"]
+        ]
+    finally:
+        second.close()
