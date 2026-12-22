@@ -13,6 +13,8 @@ Python 侧负责。
 - [Python—C++ 接口设计](docs/Python-Cpp_InterfaceDesign.md)
 - [db_hotpath 类型存根](docs/interface/db_hotpath.pyi)
 - [HTTP-JSON 通讯协议](docs/Communication-Protocol.md)
+- [HTTP-JSON 通讯协议 v2.0](docs/Communication-Protocol-v2.md)
+- [Python—C++ 接口设计 v2.0](docs/Python-Cpp_InterfaceDesign-v2.md)
 
 ## 项目结构
 
