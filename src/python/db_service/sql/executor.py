@@ -1503,6 +1503,7 @@ class SqlExecutor:
         indexes = self.catalog.indexes_for_table(table.table_id)
 
         inserted: list[tuple[tuple, tuple]] = []
+        self._fire_statement_triggers(table, "BEFORE", "INSERT")
         for row_index in range(len(bound_rows)):
             full: list[Any] = []
             for column_index, column in enumerate(table.columns):
@@ -1537,6 +1538,7 @@ class SqlExecutor:
 
         if inserted:
             self._validate_outgoing_fks(table, [row for _, row in inserted])
+        self._fire_statement_triggers(table, "AFTER", "INSERT")
 
         if returning_projection is not None:
             rows_out = [
@@ -1614,6 +1616,7 @@ class SqlExecutor:
         )
         indexes = self.catalog.indexes_for_table(table.table_id)
         mutated: list[tuple[int, tuple, tuple]] = []
+        self._fire_statement_triggers(table, "BEFORE", "UPDATE")
         for rid, old_row in self.gateway.table_scan(
             table.table_id, table.column_types, after_rid=None, limit=None
         ):
@@ -1672,6 +1675,7 @@ class SqlExecutor:
                         self._apply_fk_update(child, fk, found, action, old_key)
                     else:
                         raise self._inbound_violation("update", table, child, fk)
+        self._fire_statement_triggers(table, "AFTER", "UPDATE")
 
         if returning_projection is not None:
             rows_out = [
@@ -1709,6 +1713,7 @@ class SqlExecutor:
         )
         indexes = self.catalog.indexes_for_table(table.table_id)
         deleted: list[tuple] = []
+        self._fire_statement_triggers(table, "BEFORE", "DELETE")
         for rid, old_row in self.gateway.table_scan(
             table.table_id, table.column_types, after_rid=None, limit=None
         ):
@@ -1753,6 +1758,7 @@ class SqlExecutor:
                         raise self._inbound_violation(
                             "delete", table, child, fk
                         )
+        self._fire_statement_triggers(table, "AFTER", "DELETE")
 
         if returning_projection is not None:
             rows_out = [
@@ -3161,11 +3167,6 @@ class SqlExecutor:
         table = self.catalog.tables[resolved]
         if stmt.name in self.catalog.triggers:
             raise SqlError(sql_errors.DUPLICATE_OBJECT, f'trigger "{stmt.name}" already exists')
-        if stmt.orientation.upper() != "ROW":
-            raise SqlError(
-                sql_errors.FEATURE_NOT_SUPPORTED,
-                "only row-level triggers are supported",
-            )
         function = self.catalog.functions.get(stmt.function_name)
         if function is None or function.return_type.lower() != "trigger":
             raise SqlError(
@@ -3178,7 +3179,7 @@ class SqlExecutor:
             table_name=resolved,
             timing=stmt.timing.upper(),
             events=[event.upper() for event in stmt.events],
-            orientation="ROW",
+            orientation=stmt.orientation.upper(),
             function_name=stmt.function_name,
             owner=self._current_username(),
         )
@@ -3199,6 +3200,16 @@ class SqlExecutor:
         return _command_result()
 
     # -- row-level triggers --------------------------------------------
+    def _fire_statement_triggers(self, table, timing, event):
+        for trig in sorted(self.catalog.triggers.values(), key=lambda item: item.name):
+            if (
+                trig.table_name == table.name
+                and trig.timing.upper() == timing
+                and event in trig.events
+                and trig.orientation.upper() == "STATEMENT"
+            ):
+                self._run_trigger_function(trig, table, None, None, event)
+
     def _fire_row_triggers(self, table, timing, event, old_row, new_row):
         triggers = [
             trig for trig in sorted(self.catalog.triggers.values(), key=lambda item: item.name)

@@ -485,6 +485,26 @@ def test_v2_trigger_select_into_variable(v2):
     assert client.execute(admin, "SELECT total FROM si_stats")[1]["rows"] == [[2]]
 
 
+def test_v2_statement_level_trigger_fires_once(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE st_audit (id INT, action TEXT)")[0] == 200
+    assert client.execute(admin, "CREATE TABLE st_items (id INT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION st_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'BEGIN INSERT INTO st_audit VALUES (999, TG_OP); RETURN NULL; END'",
+    )
+    assert status == 200, error
+    status, error = client.execute(
+        admin,
+        "CREATE TRIGGER st_tr BEFORE INSERT ON st_items FOR EACH STATEMENT EXECUTE FUNCTION st_fn()",
+    )
+    assert status == 200, error
+    assert client.execute(admin, "INSERT INTO st_items VALUES (1), (2), (3)")[0] == 200
+    assert client.execute(admin, "SELECT id, action FROM st_audit")[1]["rows"] == [[999, "INSERT"]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]
