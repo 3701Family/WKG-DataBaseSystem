@@ -330,3 +330,26 @@ def test_v2_cli_authenticates_with_username_password(v2):
     )
     assert code == 0, err.getvalue()
     assert "cli_v2_ok" in out.getvalue()
+
+
+def test_v2_before_insert_trigger(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE trg_t (id INT, v TEXT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION trg_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'BEGIN NEW.v = ''changed''; RETURN NEW; END'",
+    )
+    assert status == 200, error
+    status, error = client.execute(
+        admin,
+        "CREATE TRIGGER trg_before BEFORE INSERT ON trg_t FOR EACH ROW EXECUTE FUNCTION trg_fn()",
+    )
+    assert status == 200, error
+    status, error = client.execute(admin, "INSERT INTO trg_t VALUES (1, 'orig')")
+    assert status == 200, error
+    assert client.execute(admin, "SELECT v FROM trg_t")[1]["rows"] == [["changed"]]
+    assert client.execute(admin, "DROP TRIGGER trg_before ON trg_t")[0] == 200
+    assert client.execute(admin, "INSERT INTO trg_t VALUES (2, 'orig2')")[0] == 200
+    assert client.execute(admin, "SELECT v FROM trg_t ORDER BY id")[1]["rows"] == [["changed"], ["orig2"]]

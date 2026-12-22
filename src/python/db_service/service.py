@@ -127,7 +127,7 @@ class DatabaseService:
         return {
             "alter_table": True,
             "sequences": True,
-            "triggers": False,
+            "triggers": True,
             "functions": True,
             "auth": True,
             "privileges": True,
