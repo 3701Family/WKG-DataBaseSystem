@@ -11,7 +11,7 @@ from db_service.__main__ import _default_data_dir
 
 def test_config_defaults_and_limits():
     cfg = Config()
-    assert cfg.port == 8000
+    assert cfg.port == 12224
     assert cfg.limits_payload() == {
         "max_request_bytes": 1_048_576,
         "max_rows": 10_000,

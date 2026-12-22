@@ -16,7 +16,7 @@ class Config:
     """
 
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 12224
     data_dir: Union[str, Path] = "data"
     max_request_bytes: int = 1_048_576
     max_rows: int = 10_000

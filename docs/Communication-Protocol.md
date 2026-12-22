@@ -7,7 +7,7 @@
 | 本次修订 | 补齐脚本接口及事务标准语法后的边界，并同步底层 Engine 失败关闭时全部会话失效、/health 503 的规则 |
 | 面向读者 | 数据库客户端开发者；实现 Python 数据库服务的开发人员 |
 | 传输方式 | HTTP/1.1 + UTF-8 JSON |
-| 默认监听端口 | `8000`（实际 host、port 由服务部署配置决定） |
+| 默认监听端口 | `12224`（实际 host、port 由服务部署配置决定） |
 | 接口根路径 | `/api/v1` |
 | SQL 方言 | PostgreSQL 风格的受支持子集，详见 [Python-Cpp_InterfaceDesign.md](Python-Cpp_InterfaceDesign.md) 第 2 节 |
 | 不属于本协议 | 任何具体应用的业务接口、用户界面和业务规则 |
@@ -20,7 +20,7 @@
 - 会话在服务端是内存状态，主要保存当前事务状态。`session_id` **不是登录凭证**；v1 不含用户名/口令认证、权限校验或 TLS。服务应只部署在可信网络或由部署方放在受保护的网关之后。
 - 客户端必须把 `session_id` 当作不透明字符串原样带回；不要解析它、不能在不同用户之间复用会话。持有会话 ID 的人可以借此会话执行 SQL，必须妥善保管。
 - `/execute` 每次只执行一条 SQL；需要一次提交多条语句时使用 `/script`。SQL 标准的事务命令 `START TRANSACTION`、`COMMIT`、`ROLLBACK` 也作为 SQL 语句发送，不另设事务端点。PostgreSQL 兼容 `BEGIN` 作为 `START TRANSACTION` 的别名，本文示例统一用标准写法。
-- 服务根据配置监听端口。本地环境可以用 `http://127.0.0.1:8000/api/v1`，部署后使用服务端提供的 `http://<host>:8000/api/v1`。客户端应把地址作为配置项。
+- 服务根据配置监听端口。本地环境可以用 `http://127.0.0.1:12224/api/v1`，部署后使用服务端提供的 `http://<host>:12224/api/v1`。客户端应把地址作为配置项。
 - 所有 JSON 文本编码为 UTF-8。带请求体的方法必须发 `Content-Type: application/json`。所有 JSON 响应（包括错误）使用 `Content-Type: application/json; charset=utf-8`；删除会话成功无响应体。
 - 请求体默认上限为 1,048,576 字节；`max_rows` 最大默认 10,000，缺省 1,000。实际值以 `GET /health` 返回的 `limits` 为准。
 - 请求 JSON 中不接受未定义的顶层字段；响应可能增加新字段，客户端应忽略不认识的字段。
@@ -384,7 +384,7 @@ DELETE /api/v1/sessions/s_…
 
 本节给数据库服务实现者核对功能是否齐全，不改变上面的客户端契约：
 
-1. 实现 HTTP/1.1 服务，默认端口 8000，暴露第 2 节的五个路径；JSON 编解码和错误状态码按本文。会话表保存在内存，`session_id` 使用足够随机的不可猜字符串，不能复用已删除 ID。
+1. 实现 HTTP/1.1 服务，默认端口 12224，暴露第 2 节的五个路径；JSON 编解码和错误状态码按本文。会话表保存在内存，`session_id` 使用足够随机的不可猜字符串，不能复用已删除 ID。
 2. 启动时先完成 `db_hotpath.Engine.open` 和 Python 数据字典的加载，再响应 `health.status="ok"`；停服时停止接收请求、回滚并关闭所有会话、最后关闭 Engine。
 3. 每个会话记录 `tx_state`；实现 `none/active/aborted` 的转换、显式事务持有执行权、`ROLLBACK`/删除会话释放。数据库操作调用 Python SQL 层/`db_hotpath`，不能让 HTTP 层自己改表或绕过数据字典。
 4. 同一会话的在途请求用互斥状态拒绝（`SESSION_BUSY`）；全局执行权被其他会话占用时按第 6.2 节返回 `DB_BUSY` 和 `Retry-After`。不要用不受控的多线程并发调用 `db_hotpath.Engine`。
