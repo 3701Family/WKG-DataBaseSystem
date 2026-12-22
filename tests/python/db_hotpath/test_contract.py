@@ -23,6 +23,7 @@ def test_public_api_matches_the_typed_contract():
     assert isinstance(db_hotpath.CAPABILITIES, tuple)
     assert all(isinstance(name, str) for name in db_hotpath.CAPABILITIES)
     assert "crash_recovery" in db_hotpath.CAPABILITIES
+    assert "storage_encryption" in db_hotpath.CAPABILITIES
     assert issubclass(db_hotpath.HotpathError, Exception)
 
     module_members = {

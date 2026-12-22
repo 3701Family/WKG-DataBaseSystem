@@ -55,6 +55,21 @@ print("READY", flush=True)
 time.sleep(60)
 """
 
+COMMIT_LOOP_CHILD = """
+from db_hotpath import Engine
+import sys
+
+engine = Engine.open(sys.argv[1])
+number = int(sys.argv[2])
+print("READY", flush=True)
+while True:
+    engine.begin()
+    table = engine.open_table(1, ["INT", "TEXT"])
+    table.insert((number, "commit-loop-" + str(number) + "-" + "z" * 80))
+    engine.commit()
+    number += 1
+"""
+
 
 def _wait_for_marker(process, marker):
     line = process.stdout.readline().strip()
@@ -72,6 +87,7 @@ def test_api_v2_capabilities_and_clean_recovery_status(db_dir):
     assert db_hotpath.API_VERSION == 2
     assert isinstance(db_hotpath.CAPABILITIES, tuple)
     assert "crash_recovery" in db_hotpath.CAPABILITIES
+    assert "storage_encryption" in db_hotpath.CAPABILITIES
     assert "checkpoint" not in db_hotpath.CAPABILITIES
     assert not hasattr(Engine, "checkpoint")
 
@@ -93,15 +109,15 @@ def test_api_v2_capabilities_and_clean_recovery_status(db_dir):
     reopened.rollback()
     reopened.close()
 
-    # This build does not declare storage_encryption, so a non-None key must
-    # be rejected as an invalid configuration without creating a directory.
+    # Invalid key shapes are rejected before the directory is created/touched.
     missing = Path(db_dir) / "must-not-exist"
-    assert_error(
-        "INVALID_ARGUMENT",
-        Engine.open,
-        str(missing),
-        encryption_key=b"k" * 32,
-    )
+    for bad_key in (b"short", b"k" * 33, bytearray(32), "k" * 32, 123):
+        assert_error(
+            "INVALID_ARGUMENT",
+            Engine.open,
+            str(missing),
+            encryption_key=bad_key,
+        )
     assert not missing.exists()
 
 
@@ -151,6 +167,36 @@ def test_commit_survives_process_kill_and_uncommitted_does_not(db_dir):
     assert after_kill.open_table(1, ["INT", "TEXT"]).get(3) is None
     assert after_kill.open_table(1, ["INT", "TEXT"]).count() == 2
     after_kill.close()
+
+
+def test_kill_during_commit_loop_keeps_a_contiguous_committed_prefix(db_dir):
+    engine = Engine.open(db_dir)
+    engine.begin()
+    table = engine.create_table(1, ["INT", "TEXT"])
+    table.insert_many([(i, "base-" + "x" * 80) for i in range(1500)])
+    engine.commit()
+    engine.close()
+
+    last_committed = 0
+    for delay in (0.004, 0.02, 0.04):
+        process = subprocess.Popen(
+            [sys.executable, "-c", COMMIT_LOOP_CHILD, db_dir, str(last_committed + 1)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_environment(),
+        )
+        _wait_for_marker(process, "READY")
+        time.sleep(delay)
+        _kill(process)
+        recovered = Engine.open(db_dir)
+        rows = recovered.open_table(1, ["INT", "TEXT"]).scan()
+        recovered.close()
+        assert len(rows) >= 1500
+        committed = [row[1][0] for row in rows[1500:]]
+        assert committed == list(range(1, len(committed) + 1))
+        assert len(committed) >= last_committed
+        last_committed = len(committed)
 
 
 def test_wal_tail_truncation_corruption_and_partial_header(db_dir):
