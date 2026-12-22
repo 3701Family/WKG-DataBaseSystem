@@ -410,6 +410,13 @@ def test_advanced_expressions_grouping_and_temporal_input(env):
         "SELECT '2026-01-02 03:04:05'::TIMESTAMP AS ts, "
         "'2026-01-02 03:04:05+08:00'::TIMESTAMPTZ AS tstz"
     )["rows"] == [["2026-01-02T03:04:05", "2026-01-01T19:04:05Z"]]
+    cast_row = env.execute(
+        "SELECT TIMESTAMP '2026-01-02T03:04:05'::DATE AS d, "
+        "CURRENT_DATE::TEXT AS ds, CURRENT_TIMESTAMP::TIMESTAMPTZ AS t"
+    )["rows"][0]
+    assert cast_row[0] == "2026-01-02"
+    assert len(cast_row[1]) == 10
+    assert cast_row[2].endswith("Z")
 
 
 def test_reopen_preserves_metadata_rows_indexes_and_views(db_dir):
