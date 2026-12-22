@@ -77,7 +77,8 @@ python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg `
 
 也可用环境变量 `WKGDB_BOOTSTRAP_ADMIN`、`WKGDB_BOOTSTRAP_ADMIN_PASSWORD`。
 `GET /api/v2/health` 返回 `protocol_version=2`、`recovery_status`（`clean`/`recovered`）和按实现
-如实填写的 `capabilities`；未实现的 ALTER TABLE、函数、触发器、系统目录等能力当前报告 `false`。
+如实填写的 `capabilities`；当前已支持 `information_schema` 只读系统目录和列级 SELECT/UPDATE 权限，
+未实现的 ALTER TABLE、函数、触发器、备份等能力如实报告 `false`。
 
 ## Python 命令行客户端
 

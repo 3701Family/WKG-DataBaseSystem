@@ -82,7 +82,16 @@ def test_v2_health_auth_privileges_and_default_legacy_off(v2):
     assert login["current_user"] == "admin"
     assert "wkg_admin" in login["roles"]
     admin = login["session_id"]
+    assert client.execute(admin, "SELECT CURRENT_USER")[1]["rows"] == [["admin"]]
     assert client.execute(admin, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")[0] == 200
+    status, catalog_rows = client.execute(
+        admin, "SELECT table_name FROM information_schema.tables WHERE table_name = 't'"
+    )
+    assert status == 200 and catalog_rows["rows"] == [["t"]]
+    status, column_rows = client.execute(
+        admin, "SELECT column_name FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position"
+    )
+    assert status == 200 and column_rows["rows"] == [["id"], ["name"]]
     assert client.execute(admin, "INSERT INTO t VALUES (1, 'a')")[0] == 200
     assert client.execute(admin, "CREATE ROLE reader")[0] == 200
     assert client.execute(admin, "CREATE USER bob PASSWORD 'bob-pw'")[0] == 200
@@ -149,3 +158,26 @@ def test_v2_column_encryption_roundtrip(v2):
     status, error = client.execute(admin, "SELECT decrypt('test-key', $1)", ["AAAA"])
     assert status == 400
     assert error["error"]["sqlstate"] == "22000"
+
+
+def test_v2_column_privileges(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE cp (a INT, b TEXT)")[0] == 200
+    assert client.execute(admin, "INSERT INTO cp VALUES (1, 'x')")[0] == 200
+    assert client.execute(admin, "CREATE ROLE col_reader")[0] == 200
+    assert client.execute(admin, "CREATE USER carol PASSWORD 'carol-pw'")[0] == 200
+    assert client.execute(admin, "GRANT SELECT (a) ON TABLE cp TO col_reader")[0] == 200
+    assert client.execute(admin, "GRANT UPDATE (b) ON TABLE cp TO col_reader")[0] == 200
+    assert client.execute(admin, "GRANT col_reader TO carol")[0] == 200
+    status, login = client.login("carol", "carol-pw")
+    assert status == 201
+    carol = login["session_id"]
+    assert client.execute(carol, "SELECT a FROM cp")[1]["rows"] == [[1]]
+    for sql in ("SELECT b FROM cp", "SELECT * FROM cp"):
+        status, error = client.execute(carol, sql)
+        assert status == 400 and error["error"]["sqlstate"] == "42501"
+    status, result = client.execute(carol, "UPDATE cp SET b = 'y'")
+    assert status == 200 and result["affected_rows"] == 1
+    status, error = client.execute(carol, "UPDATE cp SET a = 2")
+    assert status == 400 and error["error"]["sqlstate"] == "42501"

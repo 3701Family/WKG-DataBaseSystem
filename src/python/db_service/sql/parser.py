@@ -85,6 +85,7 @@ _STRICT_RESERVED = {
     "cross",
     "current_date",
     "current_timestamp",
+    "current_user",
     "default",
     "delete",
     "desc",
@@ -626,7 +627,7 @@ class Parser:
                     raise _unsupported("CASE expressions are not supported in v1")
                 if value in ("array", "row", "interval"):
                     raise _unsupported(f"{value.upper()} expressions are not supported in v1")
-                if value in ("current_date", "current_timestamp", "localtimestamp"):
+                if value in ("current_date", "current_timestamp", "localtimestamp", "current_user"):
                     self.advance()
                     if self.match_punct("("):
                         # PostgreSQL allows an optional precision for the timestamp forms.
@@ -1464,9 +1465,20 @@ class Parser:
         if action == "revoke" and self.match_kw("grant"):
             self.expect_kw("option"); self.expect_kw("for")
             revoke_grant_option = True
-        raw_privileges = [self._parse_any_word()]
-        while self.match_punct(","):
-            raw_privileges.append(self._parse_any_word())
+        raw_privileges: list[str] = []
+        column_privileges: list[tuple[str, list[str]]] = []
+        while True:
+            word = self._parse_any_word()
+            if self.match_punct("("):
+                cols = [self.parse_identifier()]
+                while self.match_punct(","):
+                    cols.append(self.parse_identifier())
+                self.expect_punct(")")
+                column_privileges.append((word.upper(), cols))
+            else:
+                raw_privileges.append(word)
+            if not self.match_punct(","):
+                break
         object_type: str | None = None
         objects: list[str] = []
         if self.match_kw("on"):
@@ -1517,6 +1529,7 @@ class Parser:
             action=action, privileges=privileges, object_type=object_type,
             objects=objects, grantees=grantees, grant_option=grant_option,
             revoke_grant_option=revoke_grant_option, cascade=cascade,
+            column_privileges=column_privileges,
         )
 
     def parse_create_sequence(self) -> CreateSequenceStmt:

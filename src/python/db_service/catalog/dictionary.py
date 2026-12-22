@@ -344,6 +344,7 @@ def catalog_from_dict(data: Any) -> Catalog:
                     object_name=_as_str(gobj.get("object_name"), "grant.object_name"),
                     grant_option=_as_bool(gobj.get("grant_option", False), "grant.grant_option"),
                     grantor=_optional_str(gobj.get("grantor"), "grant.grantor"),
+                    columns=[str(item) for item in _as_list(gobj.get("columns", []), "grant.columns")],
                 )
             )
         for raw in _as_list(obj.get("sequences", []), "catalog.sequences"):

@@ -48,6 +48,7 @@ from db_service.sql.binder import (
     BoundConst,
     BoundCurrentDate,
     BoundCurrentTimestamp,
+    BoundCurrentUser,
     BoundSpecialFunc,
     BoundExists,
     BoundInList,
@@ -63,6 +64,7 @@ from db_service.sql.binder import (
     DerivedSource,
     JoinPlan,
     ScanSource,
+    SystemSource,
     Scope,
     ScopeColumn,
     _derive_name,
@@ -343,6 +345,9 @@ class SqlExecutor:
             return [()]
         if isinstance(source, ScanSource):
             return self._scan_source(source)
+        if isinstance(source, SystemSource):
+            from db_service.sql.system_catalog import system_view_rows
+            return list(system_view_rows(self.catalog, source.name))
         if isinstance(source, DerivedSource):
             return self._execute_select(source.plan, None)
         if isinstance(source, JoinPlan):
@@ -389,6 +394,9 @@ class SqlExecutor:
     def _plan_width(self, plan: Any) -> int:
         if isinstance(plan, ScanSource):
             return len(plan.table.columns)
+        if isinstance(plan, SystemSource):
+            from db_service.sql.system_catalog import system_view_columns
+            return len(system_view_columns(plan.name) or [])
         if isinstance(plan, DerivedSource):
             return len(plan.plan.output_columns)
         if isinstance(plan, JoinPlan):
@@ -543,6 +551,12 @@ class SqlExecutor:
             return cast_value(value, expr.inner.type, expr.target)
         if isinstance(expr, BoundCurrentDate):
             return datetime.now().astimezone().date()
+        if isinstance(expr, BoundCurrentUser):
+            return (
+                self.context.principal.name
+                if self.context is not None and self.context.principal is not None
+                else None
+            )
         if isinstance(expr, BoundCurrentTimestamp):
             now = datetime.now().astimezone()
             if expr.with_tz:
@@ -957,7 +971,16 @@ class SqlExecutor:
                 )
             raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{resolved}" is not a table')
         table = self.catalog.tables[resolved]
-        self._check_privilege(privilege, "table", resolved, table.owner)
+        if privilege == "UPDATE" and self.context is not None:
+            if not self._privileges.has_any_column_privilege(
+                self.context.principal, "UPDATE", "table", resolved, owner=table.owner
+            ):
+                raise SqlError(
+                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                    f'permission denied for table "{resolved}"',
+                )
+        else:
+            self._check_privilege(privilege, "table", resolved, table.owner)
         return resolved
 
     def _target_table(self, name: str, alias: str | None) -> TableDef:
@@ -1315,6 +1338,18 @@ class SqlExecutor:
                 raise SqlError(
                     sql_errors.UNDEFINED_COLUMN,
                     f'column "{assignment.column}" of relation "{table.name}" does not exist',
+                )
+            if self.context is not None and not self._privileges.has_column_privilege(
+                self.context.principal,
+                "UPDATE",
+                "table",
+                table.name,
+                assignment.column,
+                owner=table.owner,
+            ):
+                raise SqlError(
+                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                    f'permission denied for column "{assignment.column}"',
                 )
             if assignment.column in seen_targets:
                 raise SqlError(
@@ -2222,6 +2257,87 @@ class SqlExecutor:
             resolved_objects.append((resolved, object_type, owner))
         caller = self._current_username()
         changed = False
+        if stmt.column_privileges:
+            if object_type != "table":
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "column privileges are only supported on tables",
+                )
+            for resolved, obj_type, owner in resolved_objects:
+                table = new_catalog.tables.get(resolved)
+                if table is None:
+                    raise SqlError(
+                        sql_errors.WRONG_OBJECT_TYPE,
+                        f'"{resolved}" is not a table',
+                    )
+                for privilege, cols in stmt.column_privileges:
+                    privilege = privilege.upper()
+                    if privilege not in ("SELECT", "UPDATE"):
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "column privileges support only SELECT and UPDATE",
+                        )
+                    for col in cols:
+                        if table.column(col) is None:
+                            raise SqlError(
+                                sql_errors.UNDEFINED_COLUMN,
+                                f'column "{col}" of relation "{resolved}" does not exist',
+                            )
+                    for grantee in stmt.grantees:
+                        if action == "grant":
+                            if self.context is not None and not self._privileges.has_privilege(
+                                self.context.principal, privilege, "table", resolved,
+                                owner=owner, grant_option=True,
+                            ):
+                                raise SqlError(
+                                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                                    "permission denied: cannot grant column privilege",
+                                )
+                            found = next(
+                                (
+                                    g for g in new_catalog.grants
+                                    if g.grantee == grantee
+                                    and g.privilege == privilege
+                                    and g.object_type == "table"
+                                    and g.object_name == resolved
+                                    and set(g.columns) == set(cols)
+                                ),
+                                None,
+                            )
+                            if found is None:
+                                new_catalog.grants.append(GrantDef(
+                                    grantee=grantee, privilege=privilege,
+                                    object_type="table", object_name=resolved,
+                                    grant_option=stmt.grant_option, grantor=caller,
+                                    columns=list(cols),
+                                ))
+                            elif stmt.grant_option:
+                                found.grant_option = True
+                            changed = True
+                        else:
+                            if self.context is not None and not self.context.principal.superuser and not (
+                                owner is not None and owner in self.context.principal.roles
+                            ):
+                                raise SqlError(
+                                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                                    "permission denied: cannot revoke column privilege",
+                                )
+                            before = len(new_catalog.grants)
+                            if stmt.revoke_grant_option:
+                                for g in new_catalog.grants:
+                                    if (g.grantee == grantee and g.privilege == privilege
+                                        and g.object_name == resolved and set(g.columns) == set(cols)):
+                                        g.grant_option = False
+                            else:
+                                new_catalog.grants = [
+                                    g for g in new_catalog.grants
+                                    if not (g.grantee == grantee and g.privilege == privilege
+                                            and g.object_type == "table"
+                                            and g.object_name == resolved
+                                            and set(g.columns) == set(cols))
+                                ]
+                            if len(new_catalog.grants) != before or stmt.revoke_grant_option:
+                                changed = True
         for resolved, obj_type, owner in resolved_objects:
             for privilege in stmt.privileges:
                 for grantee in stmt.grantees:
@@ -2234,7 +2350,8 @@ class SqlExecutor:
                         found = None
                         for grant in new_catalog.grants:
                             if (grant.grantee == grantee and grant.privilege == privilege
-                                and grant.object_type == obj_type and grant.object_name == resolved):
+                                and grant.object_type == obj_type and grant.object_name == resolved
+                                and not grant.columns):
                                 found = grant; break
                         if found is None:
                             new_catalog.grants.append(GrantDef(
@@ -2254,13 +2371,15 @@ class SqlExecutor:
                         if stmt.revoke_grant_option:
                             for grant in new_catalog.grants:
                                 if (grant.grantee == grantee and grant.privilege == privilege
-                                    and grant.object_type == obj_type and grant.object_name == resolved):
+                                    and grant.object_type == obj_type and grant.object_name == resolved
+                                    and not grant.columns):
                                     grant.grant_option = False
                         else:
                             new_catalog.grants = [
                                 g for g in new_catalog.grants
                                 if not (g.grantee == grantee and g.privilege == privilege
-                                        and g.object_type == obj_type and g.object_name == resolved)
+                                        and g.object_type == obj_type and g.object_name == resolved
+                                        and not g.columns)
                             ]
                         if len(new_catalog.grants) != before or stmt.revoke_grant_option:
                             changed = True

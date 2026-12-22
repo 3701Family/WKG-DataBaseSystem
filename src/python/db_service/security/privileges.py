@@ -88,6 +88,7 @@ class PrivilegeChecker:
                 and grant.privilege.upper() == privilege
                 and (grant.object_type.lower() == object_type)
                 and grant.object_name == object_name
+                and not grant.columns
             ):
                 if not grant_option or grant.grant_option:
                     return True
@@ -109,4 +110,55 @@ class PrivilegeChecker:
             object_name,
             owner=owner,
             grant_option=True,
+        )
+
+    def has_column_privilege(
+        self,
+        principal: Principal | None,
+        privilege: str,
+        object_type: str,
+        object_name: str,
+        column: str,
+        *,
+        owner: str | None = None,
+    ) -> bool:
+        if principal is None:
+            return False
+        if self.has_privilege(principal, privilege, object_type, object_name, owner=owner):
+            return True
+        if object_type.lower() == "view":
+            object_type = "table"
+        for grant in self.catalog.grants:
+            if (
+                grant.grantee in principal.roles
+                and grant.privilege.upper() == privilege.upper()
+                and grant.object_type.lower() == object_type.lower()
+                and grant.object_name == object_name
+                and column in grant.columns
+            ):
+                return True
+        return False
+
+    def has_any_column_privilege(
+        self,
+        principal: Principal | None,
+        privilege: str,
+        object_type: str,
+        object_name: str,
+        *,
+        owner: str | None = None,
+    ) -> bool:
+        if principal is None:
+            return False
+        if self.has_privilege(principal, privilege, object_type, object_name, owner=owner):
+            return True
+        if object_type.lower() == "view":
+            object_type = "table"
+        return any(
+            grant.grantee in principal.roles
+            and grant.privilege.upper() == privilege.upper()
+            and grant.object_type.lower() == object_type.lower()
+            and grant.object_name == object_name
+            and bool(grant.columns)
+            for grant in self.catalog.grants
         )

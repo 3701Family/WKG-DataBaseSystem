@@ -210,6 +210,7 @@ class GrantDef:
     object_name: str
     grant_option: bool = False
     grantor: str | None = None
+    columns: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -219,6 +220,7 @@ class GrantDef:
             "object_name": self.object_name,
             "grant_option": self.grant_option,
             "grantor": self.grantor,
+            "columns": list(self.columns),
         }
 
 
