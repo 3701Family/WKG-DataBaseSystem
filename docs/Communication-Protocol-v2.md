@@ -633,6 +633,10 @@ SQL：`SAVEPOINT name;`、`ROLLBACK TO [SAVEPOINT] name;`、`RELEASE [SAVEPOINT]
 
 ### 9.5 断电、WAL 与提交可见性（强制）
 
+> 实现说明：当前 C++ API v2 Engine 采用**全量快照原子提交**——事务提交写临时快照并完成
+> `fsync`/`FlushFileBuffers`，再以原子替换发布并同步目录；这是契约允许的等价持久化方案，
+> 未实现独立增量 WAL 日志。已提交/未提交/崩溃恢复语义与下文相同。
+
 - `COMMIT` 返回 200 且 `tx_state="none"` 之前，C++ Engine 必须将本次事务的 WAL 记录（含提交记录）
   持久化：写入并完成 `fsync`/Windows `FlushFileBuffers`；fsync 失败必须返回错误，不能报告提交成功。
   Engine 可自行选择 WAL/redo/undo/影子页实现，但必须保证已提交事务在进程强杀或断电后重开可恢复。

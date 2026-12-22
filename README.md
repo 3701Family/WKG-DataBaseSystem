@@ -62,6 +62,22 @@ python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg
 `--max-request-bytes`、`--max-rows`、`--default-max-rows` 配置，实际生效值以
 `GET /api/v1/health` 返回的 `limits` 为准。数据目录应放在仓库外的持久位置。
 
+## v2.0 服务
+
+当前 v2.0 使用 `db_hotpath` API v2；缺少 `crash_recovery` 的旧扩展不能作为 v2.0 服务启动。
+默认协议根路径为 `/api/v2`，`/api/v1` 仅在显式 `--enable-v1-legacy` 时兼容启用。
+首次初始化数据库必须提供初始管理员（不会生成默认口令）：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src\python;$(Resolve-Path ..\.build-hotpath\Release)"
+python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg `
+  --bootstrap-admin admin --bootstrap-admin-password 'change-this-password'
+```
+
+也可用环境变量 `WKGDB_BOOTSTRAP_ADMIN`、`WKGDB_BOOTSTRAP_ADMIN_PASSWORD`。
+`GET /api/v2/health` 返回 `protocol_version=2`、`recovery_status`（`clean`/`recovered`）和按实现
+如实填写的 `capabilities`；未实现的 ALTER TABLE、函数、触发器、系统目录等能力当前报告 `false`。
+
 ## Python 命令行客户端
 
 独立的 HTTP 客户端位于 `src/python/db_cli`，不直接访问数据库文件或 `db_hotpath`：
