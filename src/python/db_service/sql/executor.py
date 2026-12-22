@@ -663,7 +663,22 @@ class SqlExecutor:
             return self._eval_special_func(expr, env)
         if isinstance(expr, BoundUserFunction):
             values = tuple(self._eval(arg, env) for arg in expr.arg_nodes)
-            return self._eval(expr.body, EvalEnv(values, None))
+            context = self.context
+            previous = context.principal if context is not None else None
+            if expr.security == "DEFINER" and context is not None:
+                from db_service.security.privileges import principal_for_role
+                definer = principal_for_role(self.catalog, expr.owner or "")
+                if definer is None:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_OBJECT,
+                        f'function owner "{expr.owner}" does not exist',
+                    )
+                context.principal = definer
+            try:
+                return self._eval(expr.body, EvalEnv(values, None))
+            finally:
+                if context is not None:
+                    context.principal = previous
         if isinstance(expr, BoundScalarSubquery):
             rows = self._execute_select(expr.select, env)
             if not rows:
@@ -684,6 +699,51 @@ class SqlExecutor:
         if any(value is None for value in values):
             return None
         name = expr.name
+        if name == "length":
+            return len(str(values[0]))
+        if name == "lower":
+            return str(values[0]).lower()
+        if name == "upper":
+            return str(values[0]).upper()
+        if name == "trim":
+            return str(values[0]).strip()
+        if name == "ltrim":
+            return str(values[0]).lstrip()
+        if name == "rtrim":
+            return str(values[0]).rstrip()
+        if name == "concat":
+            return "".join(str(value) for value in values)
+        if name == "replace":
+            return str(values[0]).replace(str(values[1]), str(values[2]))
+        if name == "substring":
+            text = str(values[0])
+            start = max(int(values[1]) - 1, 0)
+            if len(values) == 2:
+                return text[start:]
+            length = max(int(values[2]), 0)
+            return text[start : start + length]
+        if name in ("abs", "ceil", "ceiling", "floor", "round", "trunc", "mod", "power"):
+            from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_DOWN, ROUND_HALF_UP
+            nums = [Decimal(str(v)) if not isinstance(v, Decimal) else v for v in values]
+            if name == "abs":
+                result = abs(nums[0])
+            elif name in ("ceil", "ceiling"):
+                result = nums[0].to_integral_value(rounding=ROUND_CEILING)
+            elif name == "floor":
+                result = nums[0].to_integral_value(rounding=ROUND_FLOOR)
+            elif name == "trunc":
+                result = nums[0].to_integral_value(rounding=ROUND_DOWN)
+            elif name == "round":
+                digits = int(nums[1]) if len(nums) > 1 else 0
+                quantum = Decimal(1).scaleb(-digits)
+                result = nums[0].quantize(quantum, rounding=ROUND_HALF_UP)
+            elif name == "mod":
+                result = nums[0] % nums[1]
+            else:
+                result = nums[0] ** nums[1]
+            if expr.type.code == "INT" or all(isinstance(v, int) for v in values):
+                return int(result)
+            return result
         if name in ("nextval", "currval"):
             raw_name = str(values[0])
             search_path = (

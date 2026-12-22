@@ -282,6 +282,11 @@ def test_v2_sql_scalar_function(v2):
     )[0] == 200
     status, result = client.execute(admin, "SELECT add1(4)")
     assert status == 200 and result["rows"] == [[5]]
+    status, result = client.execute(
+        admin,
+        "SELECT upper('abc'), length('abcd'), substring('hello', 2, 3), abs(-5)",
+    )
+    assert status == 200 and result["rows"] == [["ABC", 4, "ell", 5]]
     assert client.execute(admin, "DROP FUNCTION add1")[0] == 200
     status, error = client.execute(admin, "SELECT add1(4)")
     assert status == 400 and error["error"]["sqlstate"] == "42883"

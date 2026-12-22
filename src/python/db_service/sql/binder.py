@@ -193,6 +193,8 @@ class BoundUserFunction:
     arg_nodes: tuple[Any, ...]
     body: Any
     type: SqlType
+    security: str = "INVOKER"
+    owner: str | None = None
 
 
 @dataclass(frozen=True)
@@ -647,6 +649,80 @@ class Binder:
             if name == "current_user":
                 self._require_no_args(ast)
                 return self._apply_expected(BoundCurrentUser(), expected)
+            if name in ("length", "char_length"):
+                if ast.star or ast.distinct or len(ast.args) != 1:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"function {name} takes one argument")
+                arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc("length", (arg,), int_type(64))
+            if name in ("lower", "upper", "trim", "ltrim", "rtrim"):
+                if ast.star or ast.distinct or len(ast.args) != 1:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"function {name} takes one argument")
+                arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc(name, (arg,), text_type())
+            if name == "concat":
+                args = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=text_type(), allow_columns=allow_columns,
+                    )
+                    for item in ast.args
+                )
+                return BoundSpecialFunc("concat", args, text_type())
+            if name == "replace":
+                if ast.star or ast.distinct or len(ast.args) != 3:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "replace takes three text arguments")
+                args = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=text_type(), allow_columns=allow_columns,
+                    )
+                    for item in ast.args
+                )
+                return BoundSpecialFunc("replace", args, text_type())
+            if name == "substring":
+                if ast.star or ast.distinct or len(ast.args) not in (2, 3):
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "substring takes two or three arguments")
+                first = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                rest = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=int_type(32), allow_columns=allow_columns,
+                    )
+                    for item in ast.args[1:]
+                )
+                return BoundSpecialFunc("substring", (first,) + rest, text_type())
+            if name in ("abs", "ceil", "ceiling", "floor", "round", "trunc", "mod", "power"):
+                if ast.star or ast.distinct or not ast.args:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"invalid arguments for {name}")
+                args = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=None, allow_columns=allow_columns,
+                    )
+                    for item in ast.args
+                )
+                if any(arg.type.code not in ("INT", "DECIMAL") for arg in args):
+                    raise SqlError(sql_errors.DATATYPE_MISMATCH, f"numeric arguments required for {name}")
+                result_type = args[0].type if len(args) == 1 else decimal_type()
+                if name in ("ceil", "ceiling", "floor", "round", "trunc", "mod", "power"):
+                    result_type = args[0].type if name in ("ceil", "ceiling", "floor") else decimal_type()
+                return BoundSpecialFunc(name, args, result_type)
             if name in ("nextval", "currval"):
                 if ast.star or len(ast.args) != 1 or ast.distinct:
                     raise SqlError(
@@ -753,7 +829,10 @@ class Binder:
                     )
                 finally:
                     self._binding_functions.remove(name)
-                return BoundUserFunction(name, tuple(arg_nodes), body_node, return_type)
+                return BoundUserFunction(
+                    name, tuple(arg_nodes), body_node, return_type,
+                    fn.security.upper(), fn.owner,
+                )
             if name in _AGGREGATE_NAMES:
                 return self._bind_aggregate(
                     ast,
