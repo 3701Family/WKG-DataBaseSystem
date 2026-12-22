@@ -154,6 +154,11 @@ class BoundCurrentDate:
 
 
 @dataclass(frozen=True)
+class BoundCurrentUser:
+    type: SqlType = field(default_factory=text_type)
+
+
+@dataclass(frozen=True)
 class BoundSpecialFunc:
     name: str
     args: tuple[Any, ...]
@@ -213,6 +218,12 @@ class ScanSource:
 
 
 @dataclass
+class SystemSource:
+    name: str
+    alias: str | None = None
+
+
+@dataclass
 class DerivedSource:
     plan: "BoundSelect"
     alias: str | None
@@ -268,6 +279,8 @@ class ScopeColumn:
     name: str
     type: SqlType
     index: int
+    source_table: str | None = None
+    source_owner: str | None = None
 
 
 @dataclass
@@ -564,6 +577,9 @@ class Binder:
             if name == "current_date":
                 self._require_no_args(ast)
                 return self._apply_expected(BoundCurrentDate(), expected)
+            if name == "current_user":
+                self._require_no_args(ast)
+                return self._apply_expected(BoundCurrentUser(), expected)
             if name in ("nextval", "currval"):
                 if ast.star or len(ast.args) != 1 or ast.distinct:
                     raise SqlError(
@@ -709,6 +725,33 @@ class Binder:
                     f'column "{ast.parts[-1]}" does not exist',
                 )
             depth, index, type_, name = scope.resolve(ast.parts)
+            if self.context is not None:
+                permission_scope = scope
+                for _ in range(depth):
+                    if permission_scope.parent is None:
+                        break
+                    permission_scope = permission_scope.parent
+                source = next(
+                    (
+                        column
+                        for column in permission_scope.columns
+                        if column.index == index and column.name == name
+                    ),
+                    None,
+                )
+                if source is not None and source.source_table is not None:
+                    if not self.privileges.has_column_privilege(
+                        self.context.principal,
+                        "SELECT",
+                        "table",
+                        source.source_table,
+                        source.name,
+                        owner=source.source_owner,
+                    ):
+                        raise SqlError(
+                            sql_errors.INSUFFICIENT_PRIVILEGE,
+                            f'permission denied for column "{source.name}"',
+                        )
             return BoundColumnRef(depth, index, name, type_)
         if isinstance(ast, UnaryOp):
             if ast.op == "NOT":
@@ -1465,7 +1508,9 @@ class _SelectBuilder:
                 "SELECT * with no tables specified is not valid",
             )
         if qualifier is None:
-            return list(self.scope.columns)
+            entries = list(self.scope.columns)
+            self._check_star_privileges(entries)
+            return entries
         matches = [
             column for column in self.scope.columns if column.qualifier == qualifier
         ]
@@ -1474,12 +1519,40 @@ class _SelectBuilder:
                 sql_errors.UNDEFINED_TABLE,
                 f'missing FROM-clause entry for table "{qualifier}"',
             )
+        self._check_star_privileges(matches)
         return matches
+
+    def _check_star_privileges(self, columns: list[ScopeColumn]) -> None:
+        binder = self.binder
+        if binder.context is None:
+            return
+        for column in columns:
+            if column.source_table is None:
+                continue
+            if not binder.privileges.has_column_privilege(
+                binder.context.principal, "SELECT", "table",
+                column.source_table, column.name, owner=column.source_owner,
+            ):
+                raise SqlError(
+                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                    f'permission denied for column "{column.name}"',
+                )
 
     def _bind_from(self, item: Any, offset: int) -> tuple[Any, list[ScopeColumn]]:
         from db_service.sql.nodes import JoinExpr, SubqueryRef, TableRef
 
         if isinstance(item, TableRef):
+            if item.name.lower().startswith("information_schema."):
+                from db_service.sql.system_catalog import system_view_columns
+                view_columns = system_view_columns(item.name)
+                if view_columns is not None:
+                    alias = item.alias or item.name.split(".")[-1]
+                    self._claim_alias(alias)
+                    columns = [
+                        ScopeColumn(alias, col_name, col_type, offset + idx)
+                        for idx, (col_name, col_type) in enumerate(view_columns)
+                    ]
+                    return SystemSource(item.name, alias), columns
             resolved = self.binder.resolve_relation(item.name)
             kind = self.binder.catalog.relation_kind(resolved) if resolved is not None else None
             if resolved is None or kind is None:
@@ -1491,13 +1564,21 @@ class _SelectBuilder:
             self._claim_alias(alias)
             if kind == "table":
                 table = self.binder.catalog.tables[resolved]
-                self.binder.require_privilege("SELECT", "table", resolved, table.owner)
+                if self.binder.context is not None and not self.binder.privileges.has_any_column_privilege(
+                    self.binder.context.principal, "SELECT", "table", resolved, owner=table.owner
+                ):
+                    raise SqlError(
+                        sql_errors.INSUFFICIENT_PRIVILEGE,
+                        f'permission denied for table "{resolved}"',
+                    )
                 columns = [
                     ScopeColumn(
                         alias,
                         column.name,
                         sql_type_from_column(column),
                         offset + idx,
+                        resolved,
+                        table.owner,
                     )
                     for idx, column in enumerate(table.columns)
                 ]

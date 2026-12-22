@@ -349,6 +349,7 @@ class GrantStmt:
     revoke_grant_option: bool = False
     cascade: bool = False
     grantor: str | None = None
+    column_privileges: list[tuple[str, list[str]]] = field(default_factory=list)
 
 
 @dataclass
