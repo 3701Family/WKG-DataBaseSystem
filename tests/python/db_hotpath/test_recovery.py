@@ -239,10 +239,13 @@ def test_wal_tail_truncation_corruption_and_partial_header(db_dir):
     assert again.open_table(1, ["INT", "TEXT"]).get(1) == (1, "kept")
     again.close()
 
-    # A crash while first creating the WAL header leaves fewer than 24 bytes.
+    # An existing short WAL is corruption, not a fresh database.
     partial = Path(db_dir) / "partial_header"
     partial.mkdir()
     (partial / "hotpath.wal").write_bytes(b"DBHP")
+    assert_error("INTERNAL_ERROR", Engine.open, str(partial))
+    assert (partial / "hotpath.wal").read_bytes() == b"DBHP"
+    (partial / "hotpath.wal").unlink()
     fresh = Engine.open(str(partial))
     assert fresh.recovery_status == "clean"
     assert fresh.list_table_ids() == ()
