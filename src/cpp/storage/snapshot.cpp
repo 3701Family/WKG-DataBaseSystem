@@ -539,18 +539,8 @@ void DirectoryLock::release() noexcept {
 #endif
 }
 
-void load_snapshot(Engine& engine) {
-    const std::filesystem::path path = engine.directory / kSnapshotName;
-    std::error_code error;
-    const bool exists = std::filesystem::exists(path, error);
-    if (error) {
-        fail("IO_ERROR", "cannot inspect data directory: " + error.message());
-    }
-    if (!exists) {
-        return;
-    }
-
-    const std::vector<std::uint8_t> bytes = read_snapshot_file(path);
+void deserialize_state(const std::vector<std::uint8_t>& bytes,
+                       Engine& engine) {
     constexpr std::size_t kPrefixSize = kMagic.size() + sizeof(std::uint32_t);
     if (bytes.size() < kPrefixSize + sizeof(std::uint64_t) ||
         !std::equal(kMagic.begin(), kMagic.end(), bytes.begin())) {
@@ -708,7 +698,21 @@ void load_snapshot(Engine& engine) {
     engine.rid_highwater_dirty_ = false;
 }
 
-void write_snapshot(const Engine& engine) {
+void load_snapshot(Engine& engine) {
+    const std::filesystem::path path = engine.directory / kSnapshotName;
+    std::error_code error;
+    const bool exists = std::filesystem::exists(path, error);
+    if (error) {
+        fail("IO_ERROR", "cannot inspect data directory: " + error.message());
+    }
+    if (!exists) {
+        return;
+    }
+    const std::vector<std::uint8_t> bytes = read_snapshot_file(path);
+    deserialize_state(bytes, engine);
+}
+
+std::vector<std::uint8_t> serialize_state(const Engine& engine) {
     Writer writer;
     writer.raw(kMagic.data(), kMagic.size());
     writer.u32(kFormatVersion);
@@ -760,18 +764,7 @@ void write_snapshot(const Engine& engine) {
     const std::uint64_t checksum =
         fnv1a(writer.bytes().data(), writer.bytes().size());
     writer.u64(checksum);
-
-    const std::filesystem::path temporary =
-        engine.directory / kTemporarySnapshotName;
-    const std::filesystem::path final_path =
-        engine.directory / kSnapshotName;
-    try {
-        write_snapshot_file(temporary, writer.bytes());
-        atomic_replace_file(temporary, final_path);
-    } catch (...) {
-        remove_file_noexcept(temporary);
-        throw;
-    }
+    return writer.bytes();
 }
 
 }  // namespace db_hotpath

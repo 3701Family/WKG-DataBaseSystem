@@ -17,6 +17,7 @@ set(DB_HOTPATH_CORE_SOURCES
     src/cpp/storage/index_store.cpp
     src/cpp/storage/snapshot.cpp
     src/cpp/storage/table.cpp
+    src/cpp/storage/wal.cpp
 )
 
 pybind11_add_module(db_hotpath MODULE

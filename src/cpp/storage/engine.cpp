@@ -7,6 +7,7 @@
 
 #include "core/errors.hpp"
 #include "storage/snapshot.hpp"
+#include "storage/wal.hpp"
 
 namespace db_hotpath {
 
@@ -50,7 +51,16 @@ std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory) {
         engine->directory = directory;
         engine->lock =
             std::make_unique<DirectoryLock>(std::move(acquired_lock));
-        load_snapshot(*engine);
+        const WalRecovery recovered = scan_wal(directory);
+        if (recovered.last_state.has_value()) {
+            deserialize_state(*recovered.last_state, *engine);
+        } else {
+            load_snapshot(*engine);
+        }
+        engine->recovery_status_ = recovered.recovery_status;
+        engine->wal_next_sequence_ = recovered.next_sequence;
+        engine->wal_last_record_clean_ = recovered.last_record_clean;
+        finalize_wal(directory, recovered);
         return engine;
     } catch (const HotpathError&) {
         if (engine) {
@@ -109,6 +119,13 @@ void Engine::begin() {
     active_tx_ = true;
 }
 
+void Engine::persist_current_state() {
+    const std::vector<std::uint8_t> payload = serialize_state(*this);
+    append_wal_state(directory, wal_next_sequence_, payload);
+    ++wal_next_sequence_;
+    wal_last_record_clean_ = false;
+}
+
 void Engine::commit() {
     ensure_open();
     if (!active_tx_) {
@@ -120,7 +137,7 @@ void Engine::commit() {
         return;
     }
     try {
-        write_snapshot(*this);
+        persist_current_state();
     } catch (const HotpathError& exception) {
         const std::string code = exception.code();
         const std::string message = exception.message();
@@ -128,7 +145,7 @@ void Engine::commit() {
         throw HotpathError(code, "commit failed: " + message);
     } catch (const std::bad_alloc&) {
         shutdown_noexcept();
-        fail("RESOURCE_EXHAUSTED", "commit failed: memory allocation error");
+        fail("INTERNAL_ERROR", "commit failed: memory allocation error");
     } catch (const std::exception& exception) {
         const std::string message = exception.what();
         shutdown_noexcept();
@@ -202,7 +219,7 @@ void Engine::rollback_pending() {
         }
         undo.clear();
         if (rid_highwater_dirty_) {
-            write_snapshot(*this);
+            persist_current_state();
             rid_highwater_dirty_ = false;
         }
         active_tx_ = false;
@@ -236,10 +253,32 @@ void Engine::close() {
     if (closed_) {
         return;
     }
-    if (active_tx_) {
-        // rollback_pending terminal-closes on failure; let that error reach
-        // Python while keeping close() itself safe to call again.
-        rollback_pending();
+    try {
+        if (active_tx_) {
+            // rollback_pending terminal-closes on failure; let that error
+            // reach Python while keeping close() itself safe to call again.
+            rollback_pending();
+        }
+        if (!wal_last_record_clean_) {
+            append_wal_clean(directory, wal_next_sequence_);
+            ++wal_next_sequence_;
+            wal_last_record_clean_ = true;
+        }
+    } catch (const HotpathError& exception) {
+        const std::string code = exception.code();
+        const std::string message = exception.message();
+        shutdown_noexcept();
+        throw HotpathError(code, message);
+    } catch (const std::bad_alloc&) {
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "close failed: memory allocation error");
+    } catch (const std::exception& exception) {
+        const std::string message = exception.what();
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "close failed: " + message);
+    } catch (...) {
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "close failed with an unknown error");
     }
     shutdown_noexcept();
 }
