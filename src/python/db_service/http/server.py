@@ -67,6 +67,21 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         _logger.debug("%s - %s", self.address_string(), format % args)
 
+    def handle_one_request(self) -> None:
+        # A peer may reset an idle keep-alive connection (or vanish before the
+        # request line is complete).  That is an ordinary transport event, not
+        # an internal service failure, and must not make /health fail.
+        try:
+            super().handle_one_request()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        except (ConnectionError, TimeoutError):
+            pass
+
     def _handle_request(self) -> None:
         server: _DatabaseHTTPServer = self.server  # type: ignore[assignment]
         server.begin_request()
@@ -131,7 +146,7 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
                     exc.message, self._route_session_id
                 )
                 self._write_error(error)
-            except (BrokenPipeError, ConnectionResetError):
+            except (ConnectionError, TimeoutError):
                 self.close_connection = True
             except Exception as exc:  # never leak a traceback to the client
                 error = server.dispatcher.internal_error(exc)
@@ -144,7 +159,7 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
             response_writer.write_json(
                 self, error.http_status, error.error_body(), error.headers
             )
-        except (BrokenPipeError, ConnectionResetError):
+        except (ConnectionError, TimeoutError):
             self.close_connection = True
 
     def _read_json_body(self) -> dict:

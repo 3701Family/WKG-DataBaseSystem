@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import threading
 import time
 
@@ -606,6 +607,7 @@ def test_script_lexical_error_index_and_keepalive(db_dir):
     finally:
         service.stop()
 
+
     # Reuse a keep-alive connection for several requests and use chunked input.
     service, client = start_service(db_dir)
     try:
@@ -651,3 +653,46 @@ def test_script_lexical_error_index_and_keepalive(db_dir):
             connection.close()
     finally:
         service.stop()
+
+
+def test_client_disconnect_does_not_invalidate_session_or_service(environment):
+    service, client, _ = environment
+    sid = client.create_session()
+    status, _, _ = client.execute(sid, "CREATE TABLE disc (id INT PRIMARY KEY)")
+    assert status == 200
+    body = json.dumps({"sql": "INSERT INTO disc VALUES (1)"}).encode("utf-8")
+    request = (
+        f"POST /api/v1/sessions/{sid}/execute HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii") + body
+    connection = socket.create_connection(("127.0.0.1", client.port), timeout=5)
+    try:
+        connection.sendall(request)
+        # Close normally after sending the full request, without reading the
+        # response.  The server may fail to write the response, but this must
+        # never be treated as a database/service failure.
+        connection.close()
+    finally:
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+    deadline = time.time() + 5
+    observed = None
+    while time.time() < deadline:
+        status, _, result = client.execute(sid, "SELECT count(*) FROM disc")
+        if status == 200:
+            observed = result["rows"]
+            if observed == [[1]]:
+                break
+        time.sleep(0.05)
+    assert observed == [[1]]
+    status, _, health = client.json("GET", "/api/v1/health")
+    assert status == 200 and health["status"] == "ok"
+    status, _, result = client.execute(sid, "SELECT id FROM disc")
+    assert status == 200 and result["rows"] == [[1]]
