@@ -2810,6 +2810,39 @@ class SqlExecutor:
             persist_catalog(self.gateway, new_catalog)
             self.catalog.replace(new_catalog)
             return _command_result()
+        if action == "alter_type":
+            column = draft.column(stmt.column or "")
+            if column is None:
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{stmt.column}" does not exist')
+            if stmt.type_spec is None:
+                raise SqlError(sql_errors.SYNTAX_ERROR, "ALTER COLUMN TYPE is missing a type")
+            target = resolve_type_spec(stmt.type_spec)
+            old_column = copy.deepcopy(column)
+            column.type_code = target.code
+            column.type_name = target.type_name
+            column.length = target.length
+            column.precision = target.precision
+            column.scale = target.scale
+            column.int_bits = target.int_bits
+            if column.default_sql is not None:
+                try:
+                    self._validate_default_definition(column, binder)
+                except SqlError:
+                    column.default_sql = old_column.default_sql
+                    raise
+            old_type = sql_type_from_column(old_column)
+            new_type = sql_type_from_column(column)
+            new_table = copy.deepcopy(draft)
+            position = old_table.column_index(old_column.name)
+
+            def cast_column(row):
+                values = list(row)
+                if values[position] is not None:
+                    values[position] = cast_value(values[position], old_type, new_type)
+                return tuple(values)
+
+            self._rebuild_table(new_catalog, resolved, new_table, old_table, cast_column)
+            return _command_result()
         if action == "add_column":
             spec = stmt.constraint
             if not hasattr(spec, "type_spec"):
