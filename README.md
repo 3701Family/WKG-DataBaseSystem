@@ -29,7 +29,7 @@ tests/
   python/
     db_hotpath/  Python 侧 db_hotpath 接口契约、边界与对拍测试
   cpp/
-    db_hotpath/  C++ 原生测试预留
+    db_hotpath/  C++ 原生测试（CTest）
 docs/          接口设计与通讯协议
 CMakeLists.txt  仅用于构建 C++ 热路径扩展
 ```
@@ -74,6 +74,13 @@ python -m pytest tests/python/db_hotpath -q
 ```
 
 运行全部 Python 测试时使用 `python -m pytest tests/python -q`。
+
+`tests/cpp/db_hotpath` 中的原生 C++ 测试由 CMake 的 `BUILD_TESTING` 选项构建，
+可用 CTest 单独运行：
+
+```powershell
+ctest --test-dir ../.build-hotpath -C Release --output-on-failure
+```
 
 测试默认使用系统临时目录；可用环境变量 `DB_HOTPATH_TEST_ROOT` 指定测试数据库
 目录的父目录。构建产物和 pytest 缓存不提交。
