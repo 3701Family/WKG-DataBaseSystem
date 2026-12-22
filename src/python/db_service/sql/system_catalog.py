@@ -113,10 +113,11 @@ def system_view_rows(catalog: Catalog, name: str) -> list[tuple]:
             for name_, seq in sorted(catalog.sequences.items())
         ]
     if key == "information_schema.routines":
+        all_functions = list(catalog.functions.values()) + list(catalog.function_overloads)
         return [
-            (catalog.schema_of(name_), catalog.local_name(name_), "FUNCTION",
+            (catalog.schema_of(fn.name), catalog.local_name(fn.name), "FUNCTION",
              fn.return_type, fn.language)
-            for name_, fn in sorted(catalog.functions.items())
+            for fn in sorted(all_functions, key=lambda item: item.name)
         ]
     if key == "information_schema.triggers":
         result = []

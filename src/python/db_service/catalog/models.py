@@ -318,6 +318,7 @@ class Catalog:
     grants: list[GrantDef] = field(default_factory=list)
     sequences: dict[str, SequenceDef] = field(default_factory=dict)
     functions: dict[str, FunctionDef] = field(default_factory=dict)
+    function_overloads: list[FunctionDef] = field(default_factory=list)
     triggers: dict[str, TriggerDef] = field(default_factory=dict)
     next_table_id: int = 2
     next_index_id: int = 1
@@ -406,6 +407,7 @@ class Catalog:
         self.grants = other.grants
         self.sequences = other.sequences
         self.functions = other.functions
+        self.function_overloads = other.function_overloads
         self.triggers = other.triggers
         self.next_table_id = other.next_table_id
         self.next_index_id = other.next_index_id
@@ -438,6 +440,9 @@ class Catalog:
             ],
             "functions": [
                 self.functions[name].to_dict() for name in sorted(self.functions)
+            ],
+            "function_overloads": [
+                item.to_dict() for item in self.function_overloads
             ],
             "triggers": [
                 self.triggers[name].to_dict() for name in sorted(self.triggers)

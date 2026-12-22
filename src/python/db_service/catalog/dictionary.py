@@ -380,6 +380,24 @@ def catalog_from_dict(data: Any) -> Catalog:
                 security=str(fobj.get("security", "INVOKER")),
                 owner=_optional_str(fobj.get("owner"), "function.owner") or "wkg_admin",
             )
+        for raw in _as_list(obj.get("function_overloads", []), "catalog.function_overloads"):
+            fobj = _as_dict(raw, "function_overload")
+            name = _as_str(fobj.get("name"), "function.name")
+            args = []
+            for arg in _as_list(fobj.get("args", []), "function.args"):
+                if not isinstance(arg, list) or len(arg) != 3:
+                    raise _bad("function args must be [name, type, default]")
+                args.append((str(arg[0]), str(arg[1]), None if arg[2] is None else str(arg[2])))
+            catalog.function_overloads.append(FunctionDef(
+                name=name,
+                args=args,
+                return_type=_as_str(fobj.get("return_type"), "function.return_type"),
+                language=_as_str(fobj.get("language"), "function.language"),
+                body=_as_str(fobj.get("body"), "function.body"),
+                volatility=str(fobj.get("volatility", "VOLATILE")),
+                security=str(fobj.get("security", "INVOKER")),
+                owner=_optional_str(fobj.get("owner"), "function.owner") or "wkg_admin",
+            ))
         for raw in _as_list(obj.get("triggers", []), "catalog.triggers"):
             tobj = _as_dict(raw, "trigger")
             name = _as_str(tobj.get("name"), "trigger.name")

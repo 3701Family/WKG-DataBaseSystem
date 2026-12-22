@@ -754,84 +754,33 @@ class Binder:
                 )
                 result_type = BYTES_TYPE if name == "encrypt" else text_type()
                 return BoundSpecialFunc(name, (key_arg, value_arg), result_type)
-            fn = self.catalog.functions.get(name)
-            if fn is not None:
-                if fn.language.lower() != "sql" or fn.return_type.lower() == "trigger":
-                    raise SqlError(
-                        sql_errors.UNDEFINED_FUNCTION,
-                        f"function {name} is not a callable SQL scalar function",
-                    )
-                if self.context is not None and not self.privileges.has_privilege(
-                    self.context.principal, "EXECUTE", "function", fn.name, owner=fn.owner
-                ):
-                    raise SqlError(
-                        sql_errors.INSUFFICIENT_PRIVILEGE,
-                        f'permission denied for function "{fn.name}"',
-                    )
+            candidates = []
+            if name in self.catalog.functions:
+                candidates.append(self.catalog.functions[name])
+            candidates.extend(
+                fn for fn in self.catalog.function_overloads if fn.name == name
+            )
+            if candidates:
                 if ast.star or ast.distinct:
                     raise SqlError(sql_errors.UNDEFINED_FUNCTION, "unsupported function call form")
                 if name in self._binding_functions:
                     raise SqlError(sql_errors.INVALID_RECURSION, f'function "{name}" recursively calls itself')
-                if len(ast.args) > len(fn.args):
-                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"too many arguments for function {name}")
-                arg_nodes = []
-                arg_columns = []
-                for index, (arg_name, arg_type_name, default_sql) in enumerate(fn.args):
-                    arg_type = function_sql_type(arg_type_name)
-                    arg_columns.append(ScopeColumn(None, arg_name, arg_type, index))
-                    if index < len(ast.args):
-                        arg_nodes.append(self._bind_expr(
-                            ast.args[index], scope, expected=arg_type,
-                            allow_aggregate=False, select_ctx=select_ctx,
-                            view_stack=view_stack, allow_columns=allow_columns,
-                        ))
-                    elif default_sql is not None:
-                        arg_nodes.append(self._bind_expr(
-                            parse_expression(tokenize(default_sql)), Scope([]),
-                            expected=arg_type, allow_aggregate=False,
-                            select_ctx=None, view_stack=view_stack, allow_columns=False,
-                        ))
-                    else:
-                        raise SqlError(
-                            sql_errors.UNDEFINED_FUNCTION,
-                            f'function {name} requires more arguments',
+                last_error = None
+                for fn in candidates:
+                    try:
+                        return self._bind_user_function(
+                            fn, ast, scope, allow_aggregate=allow_aggregate,
+                            select_ctx=select_ctx, view_stack=view_stack,
+                            allow_columns=allow_columns,
                         )
-                if len(arg_nodes) < len(fn.args):
-                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"too few arguments for function {name}")
-                arg_scope = Scope(arg_columns)
-                return_type = function_sql_type(fn.return_type)
-                body_text = fn.body.strip()
-                if body_text.lower().startswith("select"):
-                    parsed_body = parse_select(tokenize(body_text))
-                    if (
-                        len(parsed_body.items) != 1
-                        or parsed_body.items[0].is_star
-                        or parsed_body.from_items
-                        or parsed_body.where is not None
-                        or parsed_body.group_by
-                        or parsed_body.having is not None
-                        or parsed_body.order_by
-                        or parsed_body.distinct
-                    ):
-                        raise SqlError(
-                            sql_errors.FEATURE_NOT_SUPPORTED,
-                            "SQL function body must be a single scalar SELECT expression",
-                        )
-                    body_ast = parsed_body.items[0].expr
-                else:
-                    body_ast = parse_expression(tokenize(body_text))
-                self._binding_functions.add(name)
-                try:
-                    body_node = self._bind_expr(
-                        body_ast, arg_scope, expected=return_type,
-                        allow_aggregate=False, select_ctx=None,
-                        view_stack=view_stack, allow_columns=True,
-                    )
-                finally:
-                    self._binding_functions.remove(name)
-                return BoundUserFunction(
-                    name, tuple(arg_nodes), body_node, return_type,
-                    fn.security.upper(), fn.owner,
+                    except SqlError as exc:
+                        last_error = exc
+                        continue
+                if last_error is not None and last_error.sqlstate == sql_errors.INSUFFICIENT_PRIVILEGE:
+                    raise last_error
+                raise SqlError(
+                    sql_errors.UNDEFINED_FUNCTION,
+                    f'function "{name}" does not exist with matching argument types',
                 )
             if name in _AGGREGATE_NAMES:
                 return self._bind_aggregate(
@@ -856,6 +805,84 @@ class Binder:
             allow_columns=allow_columns,
         )
         return self._apply_expected(node, expected)
+
+    def _bind_user_function(
+        self, fn, ast: FuncCall, scope: Scope, *,
+        allow_aggregate: bool, select_ctx: Any, view_stack: tuple[str, ...],
+        allow_columns: bool,
+    ) -> BoundUserFunction:
+        name = fn.name
+        if fn.language.lower() != "sql" or fn.return_type.lower() == "trigger":
+            raise SqlError(
+                sql_errors.UNDEFINED_FUNCTION,
+                f"function {name} is not a callable SQL scalar function",
+            )
+        if self.context is not None and not self.privileges.has_privilege(
+            self.context.principal, "EXECUTE", "function", fn.name, owner=fn.owner
+        ):
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                f'permission denied for function "{fn.name}"',
+            )
+        if len(ast.args) > len(fn.args):
+            raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"too many arguments for function {name}")
+        arg_nodes = []
+        arg_columns = []
+        for index, (arg_name, arg_type_name, default_sql) in enumerate(fn.args):
+            arg_type = function_sql_type(arg_type_name)
+            arg_columns.append(ScopeColumn(None, arg_name, arg_type, index))
+            if index < len(ast.args):
+                arg_nodes.append(self._bind_expr(
+                    ast.args[index], scope, expected=arg_type,
+                    allow_aggregate=False, select_ctx=select_ctx,
+                    view_stack=view_stack, allow_columns=allow_columns,
+                ))
+            elif default_sql is not None:
+                arg_nodes.append(self._bind_expr(
+                    parse_expression(tokenize(default_sql)), Scope([]),
+                    expected=arg_type, allow_aggregate=False,
+                    select_ctx=None, view_stack=view_stack, allow_columns=False,
+                ))
+            else:
+                raise SqlError(
+                    sql_errors.UNDEFINED_FUNCTION,
+                    f'function {name} requires more arguments',
+                )
+        arg_scope = Scope(arg_columns)
+        return_type = function_sql_type(fn.return_type)
+        body_text = fn.body.strip()
+        if body_text.lower().startswith("select"):
+            parsed_body = parse_select(tokenize(body_text))
+            if (
+                len(parsed_body.items) != 1
+                or parsed_body.items[0].is_star
+                or parsed_body.from_items
+                or parsed_body.where is not None
+                or parsed_body.group_by
+                or parsed_body.having is not None
+                or parsed_body.order_by
+                or parsed_body.distinct
+            ):
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "SQL function body must be a single scalar SELECT expression",
+                )
+            body_ast = parsed_body.items[0].expr
+        else:
+            body_ast = parse_expression(tokenize(body_text))
+        self._binding_functions.add(name)
+        try:
+            body_node = self._bind_expr(
+                body_ast, arg_scope, expected=return_type,
+                allow_aggregate=False, select_ctx=None,
+                view_stack=view_stack, allow_columns=True,
+            )
+        finally:
+            self._binding_functions.remove(name)
+        return BoundUserFunction(
+            name, tuple(arg_nodes), body_node, return_type,
+            fn.security.upper(), fn.owner,
+        )
 
     def _require_no_args(self, ast: FuncCall) -> None:
         if ast.args or ast.star or ast.distinct:
