@@ -123,6 +123,7 @@ from db_service.sql.type_system import (
     SqlType,
     decimal_type,
     int_type,
+    int_bounds,
     resolve_type_spec,
     sql_type_from_column,
     text_type,
@@ -697,9 +698,15 @@ class SqlExecutor:
 
     def _eval_special_func(self, expr: BoundSpecialFunc, env: EvalEnv) -> Any:
         values = [self._eval(arg, env) for arg in expr.args]
+        name = expr.name
+        if name == "coalesce":
+            return next((value for value in values if value is not None), None)
+        if name == "nullif":
+            if len(values) != 2:
+                raise SqlError(sql_errors.UNDEFINED_FUNCTION, "nullif requires two arguments")
+            return None if values[0] == values[1] else values[0]
         if any(value is None for value in values):
             return None
-        name = expr.name
         if name == "length":
             return len(str(values[0]))
         if name == "lower":
@@ -1948,19 +1955,49 @@ class SqlExecutor:
 
         table_id = new_catalog.allocate_table_id()
         columns: list[ColumnDef] = []
+        used_sequence_names = set(new_catalog.sequences) | set(new_catalog.tables) | set(new_catalog.views)
         for spec in stmt.columns:
-            sql_type = resolve_type_spec(spec.type_spec)
+            serial_bits = {"smallserial": 16, "serial": 32, "bigserial": 64}.get(
+                getattr(spec.type_spec, "name", "").lower()
+            )
+            implicit_not_null = False
+            default_sql = spec.default_sql
+            if serial_bits is not None:
+                sql_type = int_type(serial_bits)
+            else:
+                sql_type = resolve_type_spec(spec.type_spec)
+            if serial_bits is not None or spec.identity is not None:
+                if spec.identity is not None and sql_type.code != "INT":
+                    raise SqlError(
+                        sql_errors.DATATYPE_MISMATCH,
+                        "IDENTITY column must use an integer type",
+                    )
+                sequence_name = self._generate_relation_name(
+                    f"__seq_{stmt.name}_{spec.name}", used_sequence_names
+                )
+                used_sequence_names.add(sequence_name)
+                min_value, max_value = (
+                    int_bounds(sql_type.int_bits or 64)
+                    if sql_type.int_bits else (-(2**63), 2**63 - 1)
+                )
+                new_catalog.sequences[sequence_name] = SequenceDef(
+                    name=sequence_name, start_value=1, increment=1,
+                    min_value=min_value, max_value=max_value, cycle=False,
+                    next_value=1, owner=self._current_username(),
+                )
+                default_sql = "nextval('" + sequence_name.replace("'", "''") + "')"
+                implicit_not_null = True
             columns.append(
                 ColumnDef(
                     name=spec.name,
                     type_code=sql_type.code,
                     type_name=sql_type.type_name,
-                    nullable=not (spec.not_null or spec.name in pk_columns),
+                    nullable=not (spec.not_null or spec.name in pk_columns or implicit_not_null),
                     length=sql_type.length,
                     precision=sql_type.precision,
                     scale=sql_type.scale,
                     int_bits=sql_type.int_bits,
-                    default_sql=spec.default_sql,
+                    default_sql=default_sql,
                 )
             )
         draft = TableDef(
