@@ -449,3 +449,16 @@ def test_v2_alter_column_type_casts_existing_rows(v2):
     status, result = client.execute(admin, "SELECT v FROM att")
     assert status == 200 and result["rows"] == [[42]]
     assert result["columns"][0]["type_code"] == "INT"
+
+
+def test_v2_drop_constraint_removes_physical_index(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(
+        admin, "CREATE TABLE dc (id INT, v INT, CONSTRAINT dc_u UNIQUE (v), CONSTRAINT dc_ck CHECK (v > 0))"
+    )[0] == 200
+    assert client.execute(admin, "INSERT INTO dc VALUES (1, 5)")[0] == 200
+    assert client.execute(admin, "ALTER TABLE dc DROP CONSTRAINT dc_u")[0] == 200
+    assert client.execute(admin, "INSERT INTO dc VALUES (2, 5)")[0] == 200
+    assert client.execute(admin, "ALTER TABLE dc DROP CONSTRAINT dc_ck")[0] == 200
+    assert client.execute(admin, "INSERT INTO dc VALUES (3, -1)")[0] == 200
