@@ -403,6 +403,25 @@ def test_v2_trigger_declare_variables(v2):
     assert client.execute(admin, "SELECT v FROM trg_decl")[1]["rows"] == [["pre-abc"]]
 
 
+def test_v2_trigger_while_loop(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE trg_while (id INT, v INT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION trg_while_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'DECLARE i INT := 0; s INT := 0; BEGIN WHILE i < 5 LOOP i := i + 1; s := s + i; END LOOP; NEW.v := s; RETURN NEW; END'",
+    )
+    assert status == 200, error
+    assert client.execute(
+        admin,
+        "CREATE TRIGGER trg_while_tr BEFORE INSERT ON trg_while FOR EACH ROW EXECUTE FUNCTION trg_while_fn()",
+    )[0] == 200
+    status, error = client.execute(admin, "INSERT INTO trg_while VALUES (1, 0)")
+    assert status == 200, error
+    assert client.execute(admin, "SELECT v FROM trg_while")[1]["rows"] == [[15]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]

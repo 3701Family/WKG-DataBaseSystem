@@ -3307,7 +3307,7 @@ class SqlExecutor:
                 variable_positions[variable_name.lower()] = local_index
                 trigger_scope.columns.append(ScopeColumn(
                     None, variable_name, variable_type,
-                    len(scope_columns) + local_index,
+                    2 * len(columns) + local_index,
                 ))
                 local_values.append(None)
                 local_types.append(variable_type)
@@ -3361,6 +3361,24 @@ class SqlExecutor:
                     if is_word("if"):
                         position += 1
                     statements.append(("if", branches, else_statements))
+                    continue
+                if word == "while":
+                    position += 1
+                    condition_start = position
+                    while position < len(tokens) and not is_word("loop"):
+                        position += 1
+                    if position >= len(tokens):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "WHILE is missing LOOP")
+                    condition = tokens[condition_start:position]
+                    position += 1
+                    body = parse_block({"end"})
+                    if not is_word("end"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "WHILE is missing END LOOP")
+                    position += 1
+                    if not is_word("loop"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "WHILE is missing LOOP")
+                    position += 1
+                    statements.append(("while", condition, body))
                     continue
                 if word in ("elsif", "else"):
                     raise SqlError(sql_errors.SYNTAX_ERROR, "unexpected branch keyword")
@@ -3433,6 +3451,21 @@ class SqlExecutor:
                     if target == "old":
                         return tuple(old_tuple) if old_row is not None else None
                     return tuple(new_values)
+                elif kind == "while":
+                    _, condition_tokens, body_statements = statement
+                    iterations = 0
+                    while self._eval(
+                        bind_tokens(condition_tokens, BOOL_TYPE), EvalEnv(env_values())
+                    ) is True:
+                        iterations += 1
+                        if iterations > 10000:
+                            raise SqlError(
+                                sql_errors.PROGRAM_LIMIT_EXCEEDED,
+                                "WHILE loop iteration limit exceeded",
+                            )
+                        result = execute_block(body_statements)
+                        if result is not no_return:
+                            return result
                 elif kind == "raise":
                     message = next(
                         (str(token.value) for token in statement[1] if token.kind == "STRING"),
