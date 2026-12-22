@@ -46,11 +46,20 @@ class QueryClient:
         port: int = 12224,
         *,
         timeout: float | None = None,
+        protocol_version: int = 1,
+        username: str | None = None,
+        password: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout = timeout
         self.base_url = f"http://{host}:{port}"
+        if protocol_version not in (1, 2):
+            raise ValueError("protocol_version must be 1 or 2")
+        self.protocol_version = protocol_version
+        self.username = username
+        self.password = password
+        self.base_path = "/api/v2" if protocol_version == 2 else "/api/v1"
 
     def _request(
         self,
@@ -71,7 +80,7 @@ class QueryClient:
         )
         try:
             connection.request(
-                method, "/api/v1" + path, body=body, headers=headers
+                method, self.base_path + path, body=body, headers=headers
             )
             response = connection.getresponse()
             status = response.status
@@ -109,6 +118,11 @@ class QueryClient:
 
     def create_session(self, client_name: str | None = "wkgdb-cli") -> str:
         payload: dict[str, Any] = {}
+        if self.protocol_version == 2:
+            if not self.username or self.password is None:
+                raise CliError("protocol v2 requires username and password")
+            payload["username"] = self.username
+            payload["password"] = self.password
         if client_name is not None:
             payload["client_name"] = client_name
         data = self._request("POST", "/sessions", payload)

@@ -311,3 +311,22 @@ def test_v2_cold_backup_and_restore(db_dir):
         assert [row for _rid, row in rows] == [(7, "cold")]
     finally:
         gateway.close()
+
+
+def test_v2_cli_authenticates_with_username_password(v2):
+    from io import StringIO
+    from db_cli.__main__ import main as cli_main
+
+    service, _ = v2
+    out, err = StringIO(), StringIO()
+    code = cli_main(
+        [
+            "--host", "127.0.0.1", "--port", str(service.http_server.port),
+            "--protocol", "v2", "--username", "admin",
+            "--password", "admin-pw", "--no-banner",
+            "-c", "SELECT 1 AS cli_v2_ok",
+        ],
+        stdin=StringIO(), stdout=out, stderr=err,
+    )
+    assert code == 0, err.getvalue()
+    assert "cli_v2_ok" in out.getvalue()

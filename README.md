@@ -88,7 +88,12 @@ python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg `
 $env:PYTHONPATH = "$PWD\src\python"
 python -m db_cli --host 127.0.0.1 --port 12224
 python -m db_cli --host 127.0.0.1 --port 12224 -c "SELECT 1;"
+python -m db_cli --host 127.0.0.1 --port 12224 --protocol v2 `
+  --username admin --password 'change-this-password'
 ```
+
+提供 `--username/--password` 时自动使用 `/api/v2` 认证会话；也可用
+`WKGDB_USERNAME`/`WKGDB_PASSWORD` 环境变量。`--legacy-v1` 仅供 v1.4 兼容模式。
 
 交互模式支持多行 SQL（按顶层 `;` 结束）、`\?`、`\conninfo`、`\q`，提示符会随
 `tx_state` 变为 `wkg=>`、`wkg=*>`、`wkg=!>`。标准输入被重定向时按管道模式逐条
