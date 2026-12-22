@@ -13,6 +13,7 @@
 
 #include "core/errors.hpp"
 #include "python/python_convert.hpp"
+#include "python/storage_bindings.hpp"
 #include "sorting/sort.hpp"
 
 namespace py = pybind11;
@@ -147,6 +148,7 @@ PYBIND11_MODULE(db_hotpath, module) {
 
     pyconv::initialize();
     register_error_type(module);
+    bindings::bind_storage(module);
 
     py::class_<SortField>(module, "SortField",
                           "One ORDER BY key: direction and NULL placement")
