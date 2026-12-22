@@ -1,0 +1,81 @@
+"""SQLSTATE constants and the SQL error type."""
+
+from __future__ import annotations
+
+from db_service.common.errors import SqlError
+
+# Class 08 - connection / binding
+PROTOCOL_VIOLATION = "08P01"
+UNDEFINED_PARAMETER = "42P02"
+
+# Class 22 - data exception
+DATA_EXCEPTION = "22000"
+INVALID_TEXT_REPRESENTATION = "22P02"
+NUMERIC_VALUE_OUT_OF_RANGE = "22003"
+DIVISION_BY_ZERO = "22012"
+INVALID_PARAMETER_VALUE = "22023"
+INVALID_ESCAPE = "22025"
+SUBSTRING_ERROR = "22011"
+INVALID_DATETIME_FORMAT = "22007"
+DATETIME_FIELD_OVERFLOW = "22008"
+
+# Class 23 - integrity constraint violation
+NOT_NULL_VIOLATION = "23502"
+FOREIGN_KEY_VIOLATION = "23503"
+UNIQUE_VIOLATION = "23505"
+CHECK_VIOLATION = "23514"
+
+# Class 25 - invalid transaction state
+ACTIVE_SQL_TRANSACTION = "25001"
+NO_ACTIVE_SQL_TRANSACTION = "25P01"
+IN_FAILED_SQL_TRANSACTION = "25P02"
+READ_ONLY_SQL_TRANSACTION = "25006"
+
+# Class 0A - feature not supported
+FEATURE_NOT_SUPPORTED = "0A000"
+
+# Class 21 - cardinality violation
+CARDINALITY_VIOLATION = "21000"
+
+# Class 42 - syntax error or access rule violation
+SYNTAX_ERROR = "42601"
+UNDEFINED_COLUMN = "42703"
+UNDEFINED_TABLE = "42P01"
+UNDEFINED_FUNCTION = "42883"
+UNDEFINED_TYPE = "42704"
+DUPLICATE_COLUMN = "42701"
+DUPLICATE_TABLE = "42P07"
+DUPLICATE_OBJECT = "42710"
+AMBIGUOUS_COLUMN = "42702"
+AMBIGUOUS_FUNCTION = "42725"
+GROUPING_ERROR = "42803"
+WINDOWING_ERROR = "42P20"
+INVALID_RECURSION = "42P17"
+DATATYPE_MISMATCH = "42804"
+WRONG_OBJECT_TYPE = "42809"
+UNDEFINED_OBJECT = "42704"
+INDETERMINATE_DATATYPE = "42P18"
+INVALID_COLUMN_REFERENCE = "42P10"
+INVALID_TABLE_DEFINITION = "42P16"
+DUPLICATE_ALIAS = "42712"
+
+# Class 53 - insufficient resources
+INSUFFICIENT_RESOURCES = "53200"
+
+# Class 2B - dependent privilege descriptors still exist
+DEPENDENT_OBJECTS_STILL_EXIST = "2BP01"
+
+# Class 55 - object not in prerequisite state
+OBJECT_NOT_IN_PREREQUISITE_STATE = "55000"
+
+# Class 58 - system error
+SYSTEM_ERROR = "58000"
+IO_ERROR = "58030"
+INTERNAL_ERROR = "XX000"
+
+
+def sql_error(sqlstate: str, message: str) -> SqlError:
+    return SqlError(sqlstate, message)
+
+
+__all__ = ["SqlError", "sql_error"]
