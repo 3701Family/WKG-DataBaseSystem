@@ -381,3 +381,22 @@ def test_v2_foreign_key_cascade_actions(v2):
     assert client.execute(admin, "SELECT pid FROM fk_child")[1]["rows"] == [[2]]
     assert client.execute(admin, "DELETE FROM fk_parent WHERE id = 2")[0] == 200
     assert client.execute(admin, "SELECT id FROM fk_child")[1]["rows"] == []
+
+
+def test_v2_alter_table_add_constraints(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    for sql in (
+        "CREATE TABLE ac (a INT, b INT, c INT)",
+        "INSERT INTO ac VALUES (1, 2, 3)",
+        "ALTER TABLE ac ADD CONSTRAINT ac_pk PRIMARY KEY (a)",
+        "ALTER TABLE ac ADD CONSTRAINT ac_u UNIQUE (b)",
+        "ALTER TABLE ac ADD CONSTRAINT ac_ck CHECK (c > 0)",
+        "CREATE TABLE ac_parent (id INT PRIMARY KEY)",
+        "INSERT INTO ac_parent VALUES (3)",
+        "ALTER TABLE ac ADD CONSTRAINT ac_fk FOREIGN KEY (c) REFERENCES ac_parent(id) ON DELETE CASCADE",
+    ):
+        status, error = client.execute(admin, sql)
+        assert status == 200, (sql, error)
+    assert client.execute(admin, "DELETE FROM ac_parent WHERE id = 3")[0] == 200
+    assert client.execute(admin, "SELECT a FROM ac")[1]["rows"] == []
