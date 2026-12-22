@@ -1,4 +1,4 @@
-#include "python/index_bindings.hpp"
+#include "bindings/index_bindings.hpp"
 
 #include <pybind11/pybind11.h>
 
@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "core/errors.hpp"
-#include "python/python_convert.hpp"
+#include "bindings/python_convert.hpp"
 #include "storage/engine.hpp"
 #include "storage/index_store.hpp"
 

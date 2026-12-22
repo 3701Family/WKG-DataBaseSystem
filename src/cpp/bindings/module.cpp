@@ -12,9 +12,9 @@
 #include <utility>
 
 #include "core/errors.hpp"
-#include "python/index_bindings.hpp"
-#include "python/python_convert.hpp"
-#include "python/storage_bindings.hpp"
+#include "bindings/index_bindings.hpp"
+#include "bindings/python_convert.hpp"
+#include "bindings/storage_bindings.hpp"
 #include "sorting/sort.hpp"
 
 namespace py = pybind11;

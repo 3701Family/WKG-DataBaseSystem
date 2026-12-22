@@ -1,4 +1,4 @@
-#include "python/storage_bindings.hpp"
+#include "bindings/storage_bindings.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "core/errors.hpp"
-#include "python/python_convert.hpp"
+#include "bindings/python_convert.hpp"
 #include "storage/engine.hpp"
 #include "storage/index_store.hpp"
 #include "storage/table.hpp"
