@@ -322,7 +322,6 @@ def _validate_semantics(catalog: Catalog) -> None:
             if (
                 not pk_index.unique
                 or pk_index.columns != table.primary_key
-                or pk_index.constraint_name != f"__pk_{table.name}"
             ):
                 raise _bad(f"table {table.name!r} primary key index does not match")
         elif pk_indexes:
