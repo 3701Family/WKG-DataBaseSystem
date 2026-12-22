@@ -52,6 +52,7 @@ from db_service.sql.nodes import (
     PrimaryKeyConstraint,
     SelectItem,
     SelectStmt,
+    SetOpStmt,
     RoleStmt,
     SavepointStmt,
     SequenceOptions,
@@ -810,11 +811,9 @@ class Parser:
                 for_update = True
             else:
                 raise _unsupported("only FOR UPDATE row locking is supported")
-        if self.is_kw("union") or self.is_kw("intersect") or self.is_kw("except"):
-            raise _unsupported("set operations are not supported in v1")
         if self.is_kw("into"):
             raise _unsupported("SELECT INTO is not supported in v1")
-        return SelectStmt(
+        stmt = SelectStmt(
             items=items,
             from_items=from_items,
             where=where,
@@ -826,6 +825,13 @@ class Parser:
             distinct=distinct,
             for_update=for_update,
         )
+        while self.is_kw("union") or self.is_kw("intersect") or self.is_kw("except"):
+            kind = self.current().value.lower()
+            self.advance()
+            all_rows = self.match_kw("all")
+            right = self.parse_select()
+            stmt = SetOpStmt(kind=kind, all=all_rows, left=stmt, right=right)
+        return stmt
 
     def parse_select_list(self) -> list[SelectItem]:
         items = [self.parse_select_item()]
