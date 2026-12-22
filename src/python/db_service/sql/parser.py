@@ -405,7 +405,7 @@ class Parser:
         elif word in ("savepoint", "release"):
             raise _unsupported(f"{word.upper()} is not supported")
         elif word == "with":
-            raise _unsupported("common table expressions are not supported in v1")
+            stmt = self.parse_with_select()
         elif word in _UNSUPPORTED_LEADING:
             raise _unsupported(f"{word.upper()} is not supported in v1")
         else:
@@ -417,6 +417,32 @@ class Parser:
         return stmt
 
     # -- expressions ---------------------------------------------------
+    def parse_with_select(self):
+        self.expect_kw("with")
+        if self.match_kw("recursive"):
+            raise _unsupported("recursive CTEs are not supported")
+        ctes = []
+        while True:
+            name = self.parse_identifier()
+            column_names = None
+            if self.match_punct("("):
+                column_names = [self.parse_identifier()]
+                while self.match_punct(","):
+                    column_names.append(self.parse_identifier())
+                self.expect_punct(")")
+            self.expect_kw("as")
+            self.expect_punct("(")
+            query = self.parse_select()
+            self.expect_punct(")")
+            ctes.append((name, column_names, query))
+            if not self.match_punct(","):
+                break
+        main = self.parse_select()
+        if isinstance(main, SelectStmt):
+            main.ctes = ctes
+            return main
+        raise _unsupported("set operations after WITH are not supported")
+
     def parse_expr(self):
         return self._parse_or()
 

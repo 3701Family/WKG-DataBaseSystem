@@ -169,6 +169,7 @@ class SelectStmt:
     offset: Any | None = None
     distinct: bool = False
     for_update: bool = False
+    ctes: list[Any] = field(default_factory=list)
 
 
 @dataclass
