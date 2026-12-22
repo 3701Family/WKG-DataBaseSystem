@@ -10,12 +10,15 @@ find_package(Python 3.9 COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 
 pybind11_add_module(db_hotpath MODULE
+    src/index/bplus_tree.cpp
     src/python/module.cpp
     src/core/types.cpp
+    src/python/index_bindings.cpp
     src/python/python_convert.cpp
     src/python/storage_bindings.cpp
     src/sorting/sort.cpp
     src/storage/engine.cpp
+    src/storage/index_store.cpp
     src/storage/snapshot.cpp
     src/storage/table.cpp
 )
