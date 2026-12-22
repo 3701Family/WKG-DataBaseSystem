@@ -46,6 +46,24 @@ def system_view_columns(name: str):
             ("constraint_schema", text()), ("constraint_name", text()),
             ("table_schema", text()), ("table_name", text()), ("constraint_type", text()),
         ],
+        "information_schema.key_column_usage": [
+            ("constraint_catalog", text()), ("constraint_schema", text()),
+            ("constraint_name", text()), ("table_catalog", text()),
+            ("table_schema", text()), ("table_name", text()),
+            ("column_name", text()), ("ordinal_position", int_type(32)),
+        ],
+        "information_schema.referential_constraints": [
+            ("constraint_catalog", text()), ("constraint_schema", text()),
+            ("constraint_name", text()), ("unique_constraint_catalog", text()),
+            ("unique_constraint_schema", text()), ("unique_constraint_name", text()),
+            ("match_option", text()), ("update_rule", text()), ("delete_rule", text()),
+        ],
+        "information_schema.constraint_column_usage": [
+            ("table_catalog", text()), ("table_schema", text()),
+            ("table_name", text()), ("column_name", text()),
+            ("constraint_catalog", text()), ("constraint_schema", text()),
+            ("constraint_name", text()),
+        ],
     }
     return rows.get(key)
 
@@ -123,5 +141,53 @@ def system_view_rows(catalog: Catalog, name: str) -> list[tuple]:
                 result.append((schema, fk.name, schema, local, "FOREIGN KEY"))
             for check in table.checks:
                 result.append((schema, check.name, schema, local, "CHECK"))
+        return result
+    if key == "information_schema.key_column_usage":
+        result = []
+        for rel_name, table in sorted(catalog.tables.items()):
+            schema = catalog.schema_of(rel_name)
+            local = catalog.local_name(rel_name)
+            def add(constraint_name: str, columns: list[str]) -> None:
+                for ordinal, col_name in enumerate(columns, 1):
+                    result.append(("wkg", schema, constraint_name, "wkg", schema, local, col_name, ordinal))
+            if table.primary_key:
+                add(f"{local}_pkey", table.primary_key)
+            for unique in table.uniques:
+                add(unique.name, unique.columns)
+            for fk in table.foreign_keys:
+                add(fk.name, fk.columns)
+        return result
+    if key == "information_schema.referential_constraints":
+        result = []
+        for rel_name, table in sorted(catalog.tables.items()):
+            schema = catalog.schema_of(rel_name)
+            for fk in table.foreign_keys:
+                parent = catalog.tables.get(fk.ref_table)
+                parent_schema = catalog.schema_of(fk.ref_table)
+                unique_name = ""
+                if parent is not None:
+                    if parent.primary_key == fk.ref_columns:
+                        unique_name = f"{catalog.local_name(fk.ref_table)}_pkey"
+                    else:
+                        for unique in parent.uniques:
+                            if unique.columns == fk.ref_columns:
+                                unique_name = unique.name
+                                break
+                result.append((
+                    "wkg", schema, fk.name, "wkg", parent_schema, unique_name,
+                    "SIMPLE", "NO ACTION", "NO ACTION",
+                ))
+        return result
+    if key == "information_schema.constraint_column_usage":
+        result = []
+        for table in sorted(catalog.tables.values(), key=lambda item: item.name):
+            for fk in table.foreign_keys:
+                parent_schema = catalog.schema_of(fk.ref_table)
+                parent_name = catalog.local_name(fk.ref_table)
+                for col in fk.ref_columns:
+                    result.append((
+                        "wkg", parent_schema, parent_name, col,
+                        "wkg", catalog.schema_of(table.name), fk.name,
+                    ))
         return result
     return []

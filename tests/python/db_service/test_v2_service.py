@@ -92,6 +92,12 @@ def test_v2_health_auth_privileges_and_default_legacy_off(v2):
         admin, "SELECT column_name FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position"
     )
     assert status == 200 and column_rows["rows"] == [["id"], ["name"]]
+    status, key_rows = client.execute(
+        admin,
+        "SELECT column_name FROM information_schema.key_column_usage "
+        "WHERE table_name = 't' ORDER BY ordinal_position",
+    )
+    assert status == 200 and key_rows["rows"] == [["id"]]
     assert client.execute(admin, "INSERT INTO t VALUES (1, 'a')")[0] == 200
     assert client.execute(admin, "CREATE ROLE reader")[0] == 200
     assert client.execute(admin, "CREATE USER bob PASSWORD 'bob-pw'")[0] == 200
