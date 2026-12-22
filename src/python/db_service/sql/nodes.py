@@ -227,6 +227,8 @@ class ConstraintSpec:
     expr_sql: str | None = None
     ref_table: str | None = None
     ref_columns: list[str] | None = None
+    on_delete: str = "NO ACTION"
+    on_update: str = "NO ACTION"
 
 
 @dataclass
@@ -264,6 +266,8 @@ class ForeignKeyConstraint:
     columns: list[str]
     ref_table: str
     ref_columns: list[str] | None
+    on_delete: str = "NO ACTION"
+    on_update: str = "NO ACTION"
 
 
 @dataclass

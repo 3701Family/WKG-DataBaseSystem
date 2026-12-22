@@ -364,3 +364,20 @@ def test_v2_before_insert_trigger(v2):
     assert client.execute(admin, "DROP TRIGGER trg_before ON trg_t")[0] == 200
     assert client.execute(admin, "INSERT INTO trg_t VALUES (2, 'orig2')")[0] == 200
     assert client.execute(admin, "SELECT v FROM trg_t ORDER BY id")[1]["rows"] == [["changed"], ["orig2"]]
+
+
+def test_v2_foreign_key_cascade_actions(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    for sql in (
+        "CREATE TABLE fk_parent (id INT PRIMARY KEY)",
+        "CREATE TABLE fk_child (id INT, pid INT REFERENCES fk_parent(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        "INSERT INTO fk_parent VALUES (1)",
+        "INSERT INTO fk_child VALUES (10, 1)",
+        "UPDATE fk_parent SET id = 2 WHERE id = 1",
+    ):
+        status, error = client.execute(admin, sql)
+        assert status == 200, error
+    assert client.execute(admin, "SELECT pid FROM fk_child")[1]["rows"] == [[2]]
+    assert client.execute(admin, "DELETE FROM fk_parent WHERE id = 2")[0] == 200
+    assert client.execute(admin, "SELECT id FROM fk_child")[1]["rows"] == []

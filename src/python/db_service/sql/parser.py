@@ -1217,7 +1217,7 @@ class Parser:
                     while self.match_punct(","):
                         ref_columns.append(self.parse_identifier())
                     self.expect_punct(")")
-                self._parse_reference_actions()
+                on_delete, on_update = self._parse_reference_actions()
                 spec.constraints.append(
                     ConstraintSpec(
                         kind="foreign_key",
@@ -1225,6 +1225,8 @@ class Parser:
                         columns=[name],
                         ref_table=ref_table,
                         ref_columns=ref_columns,
+                        on_delete=on_delete,
+                        on_update=on_update,
                     )
                 )
                 continue
@@ -1238,7 +1240,9 @@ class Parser:
             raise _syntax("invalid column constraint", token)
         return spec
 
-    def _parse_reference_actions(self) -> None:
+    def _parse_reference_actions(self) -> tuple[str, str]:
+        on_delete = "NO ACTION"
+        on_update = "NO ACTION"
         if self.match_kw("match"):
             if self.match_kw("simple"):
                 pass
@@ -1246,22 +1250,39 @@ class Parser:
                 raise _unsupported("only MATCH SIMPLE is supported for foreign keys")
         while True:
             if self.match_kw("on"):
-                if not (self.match_kw("delete") or self.match_kw("update")):
+                is_delete = self.match_kw("delete")
+                is_update = False if is_delete else self.match_kw("update")
+                if not (is_delete or is_update):
                     raise _syntax("expected DELETE or UPDATE after ON", self.current())
                 if self.match_kw("no"):
                     self.expect_kw("action")
+                    action = "NO ACTION"
                 elif self.match_kw("restrict"):
-                    pass
+                    action = "RESTRICT"
+                elif self.match_kw("cascade"):
+                    action = "CASCADE"
+                elif self.match_kw("set"):
+                    if self.match_kw("null"):
+                        action = "SET NULL"
+                    elif self.match_kw("default"):
+                        action = "SET DEFAULT"
+                    else:
+                        raise _syntax("expected NULL or DEFAULT after SET", self.current())
                 else:
                     raise _unsupported(
-                        "only NO ACTION / RESTRICT foreign-key actions are supported in v1"
+                        "unsupported foreign-key action"
                     )
+                if is_delete:
+                    on_delete = action
+                else:
+                    on_update = action
                 continue
             if self.is_kw("deferrable") or self.is_kw("not") and self.is_kw("deferrable", 1):
                 raise _unsupported("deferrable constraints are not supported in v1")
             if self.is_kw("initially"):
                 raise _unsupported("deferrable constraints are not supported in v1")
             break
+        return on_delete, on_update
 
     def _parse_table_constraint(self):
         name: str | None = None
@@ -1293,8 +1314,8 @@ class Parser:
             ref_columns = None
             if self.is_punct("("):
                 ref_columns = self._parse_name_list()
-            self._parse_reference_actions()
-            return ForeignKeyConstraint(name, columns, ref_table, ref_columns)
+            on_delete, on_update = self._parse_reference_actions()
+            return ForeignKeyConstraint(name, columns, ref_table, ref_columns, on_delete, on_update)
         raise _unsupported("unsupported table constraint")
 
     def _parse_name_list(self) -> list[str]:

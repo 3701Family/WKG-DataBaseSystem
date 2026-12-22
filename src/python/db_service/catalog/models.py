@@ -64,6 +64,8 @@ class ForeignKeyDef:
     columns: list[str]
     ref_table: str
     ref_columns: list[str]
+    on_delete: str = "NO ACTION"
+    on_update: str = "NO ACTION"
 
     def to_dict(self) -> dict:
         return {
@@ -71,6 +73,8 @@ class ForeignKeyDef:
             "columns": list(self.columns),
             "ref_table": self.ref_table,
             "ref_columns": list(self.ref_columns),
+            "on_delete": self.on_delete,
+            "on_update": self.on_update,
         }
 
 

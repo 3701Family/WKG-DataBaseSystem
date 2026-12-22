@@ -201,6 +201,8 @@ def _table_from_dict(data: Any) -> TableDef:
                 columns=list(cols),
                 ref_table=ref_table,
                 ref_columns=list(ref_cols),
+                on_delete=str(fobj.get("on_delete", "NO ACTION")),
+                on_update=str(fobj.get("on_update", "NO ACTION")),
             )
         )
 
