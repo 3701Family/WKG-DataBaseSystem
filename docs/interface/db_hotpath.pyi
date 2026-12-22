@@ -3,9 +3,11 @@
 The database framework, SQL layer, data dictionary and all policy decisions
 are implemented in Python.  This extension only provides native storage and
 high-performance algorithms: table records, B+ tree indexes, and sorting.
+Both timezone-aware ``TIMESTAMP`` and timezone-naive ``TIMESTAMP_NTZ`` values
+are represented by Python ``datetime.datetime``.
 
 This file is a typing stub, not a runtime implementation.  Behavioral rules
-are specified in ``docs/Python_C++接口设计.md``.
+are specified in ``docs/Python-Cpp_InterfaceDesign.md``.
 """
 
 from collections.abc import Sequence
@@ -17,7 +19,7 @@ API_VERSION: int
 ENGINE_VERSION: str
 
 TypeCode: TypeAlias = Literal[
-    "BOOL", "INT", "DECIMAL", "TEXT", "DATE", "TIMESTAMP", "BYTES"
+    "BOOL", "INT", "DECIMAL", "TEXT", "DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "BYTES"
 ]
 Scalar: TypeAlias = None | bool | int | Decimal | str | bytes | date | datetime
 Row: TypeAlias = tuple[Scalar, ...]

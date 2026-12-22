@@ -2,15 +2,17 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v3.0（C++ 实施基线） |
-| 编写日期 | 2026-12-21 |
+| 文档版本 | v3.1（按 2026-12-22 修订关系模型更新） |
+| 编写日期 | 2026-12-22 |
 | 定位 | 课程设计：Python 实现数据库系统主体，C++ 只提供高性能底层对象和算法 |
 | SQL 方言 | 以 PostgreSQL 15/16 的常用语法、语义为参照，支持范围见第 2 节；不追求完整兼容 |
 | C++ 扩展模块 | `db_hotpath`（pybind11，API v1） |
-| 类型化存根 | [`interfaces/db_hotpath.pyi`](interfaces/db_hotpath.pyi) |
+| 类型化存根 | [`interface/db_hotpath.pyi`](interface/db_hotpath.pyi) |
 | 取代 | 本文取代此前按“C++ 内核 + Python 薄门面”写的 `academic_core` v1/v2 方案；旧存根已废止 |
 
 **一句话边界：Python 负责数据库系统的框架、SQL、数据字典、事务流程和对外服务；C++ 只负责表记录存储、B+ 树索引、排序这些性能敏感部分。C++ 不解析 SQL、不认识表名、不管理会话，也不内置学生管理系统的任何业务规则。**
+
+> **v3.1 修订说明。** 本版依据 2026-12-22 修订的《学业过程管理系统ER图_关系模型_合并版》重新核对：应用模型为 24 张全局基表加人员组织、教学资源、学业成绩、账号权限四个域的只读展示视图；姓名只在人员表，联系表覆盖负责、先修、选课记录等。它们仍是 Python 数据字典中的上层应用模式，不是 C++ 内置结构。对接口的影响只有：补充无时区时间戳类型及相应比较规则，并在 2.4 节记录新模型的类型/键/约束适配。C++ 的对象、方法及调用形状不变。
 
 ## 1. 职责边界与功能清单
 
@@ -84,10 +86,13 @@ C++ 不负责：SQL 文本解析、表名/列名、数据字典、网络、会�
 | `TEXT`、`VARCHAR(n)` | `TEXT` | `str`（Unicode；长度由 SQL 层检查） |
 | `DATE` | `DATE` | `datetime.date` |
 | `TIMESTAMP WITH TIME ZONE` | `TIMESTAMP` | 带时区的 `datetime.datetime` |
+| `TIMESTAMP WITHOUT TIME ZONE` | `TIMESTAMP_NTZ` | 不带时区的 `datetime.datetime` |
 | `BYTEA` | `BYTES` | `bytes` |
 
 - `C++` 不得用二进制浮点保存 `DECIMAL`；`Decimal` 不转成 `float`/`double`。`NaN`、`Infinity`、`sNaN` 不接受（`TYPE_ERROR`）。
-- `TIMESTAMP` 必须是 timezone-aware 的 `datetime`，存储为绝对时刻并归一化到 UTC；比较按绝对时刻。
+- `TIMESTAMP` 必须是 timezone-aware 的 `datetime`，存储为绝对时刻并归一化到 UTC；比较按绝对时刻。它对应 PostgreSQL 的 `TIMESTAMP WITH TIME ZONE`/`TIMESTAMPTZ`。
+- `TIMESTAMP_NTZ` 接受 `tzinfo is None` 的 naïve `datetime`，表示不带时区的墙上时间；不换算时区，直接保存和比较本地日期时间。它对应 PostgreSQL 的 `TIMESTAMP WITHOUT TIME ZONE`。新关系模型中的 `DATETIME` 字段（选课时间、退课时间、录入时间、修改时间、提交时间、成绩截止时间等）按此类型落地。
+- 两个时间戳类型不能混用：把带时区的值传给 `TIMESTAMP_NTZ`，或把无时区值传给 `TIMESTAMP`，都必须抛 `TYPE_ERROR`，不能自行假设时区。
 - `DATE` 只接受 `date`，不接受 `datetime`；`BOOL` 只接受 `bool`，不能把 Python 的 `True/False` 当作 `INT`；反过来也不能把整数当布尔。
 - NULL 统一用 `None` 表示。
 
@@ -100,16 +105,35 @@ Python 的 SQL 层至少实现以下 PostgreSQL 风格能力；不在清单内�
 - DML：`INSERT ... VALUES`（可多行）、`UPDATE ... SET ... WHERE`、`DELETE ... WHERE`，均支持 `RETURNING`。
 - 查询：`SELECT` 列表和列别名、`WHERE`、`INNER/LEFT JOIN`、`DISTINCT`、`GROUP BY`、`HAVING`、`ORDER BY`（ASC/DESC、NULLS FIRST/LAST）、`LIMIT/OFFSET`、`COUNT/SUM/AVG/MIN/MAX`、基本算术和比较表达式、AND/OR/NOT、`IS [NOT] NULL`、`IN (…)`、简单子查询。
 - 事务命令：`BEGIN`、`COMMIT`、`ROLLBACK`；由 Python 的事务管理器处理，再调用 `Engine.begin/commit/rollback`。
+- 时间函数：至少支持 `CURRENT_DATE`、`CURRENT_TIMESTAMP`（会话本地时间），用于列默认值；写入 `TIMESTAMP_NTZ` 时取无时区的当前本地墙上时间，写入 `TIMESTAMP` 时带时区。
 - 列名按 PostgreSQL 规则解析；未加引号名字折叠为小写。`SERIAL`/`IDENTITY`、数组、JSON、区间、枚举、自定义函数/类型、窗口函数、递归 CTE、PL/pgSQL、存储过程、触发器和扩展不属于第一版。若课程任务书要求，再由 Python 侧另立功能设计，不修改本热路径接口。
 - PostgreSQL 的线协议、`psql` 直连、完整 `pg_catalog` 不在目标内。Python 对外使用自己的简单协议，协议另行定义。
+
+### 2.4 与 2026-12-22 修订关系模型的对齐
+
+本节只记录“上层模型用了什么、Python 如何承接、是否改 C++ 接口”。它不把业务表硬编码进 `db_hotpath`。
+
+| 新模型中的用法 | Python 侧承接 | 对 `db_hotpath` 的影响 |
+| --- | --- | --- |
+| 24 张全局基表只保留一套；`学生/教师/辅导员` 不再存姓名，姓名只在 `人员` | 表名、列名和视图定义只在 Python 数据字典中；四域“含姓名”的局部模式解释为 JOIN 人员后的只读视图，不创建重复基表 | 无；C++ 只按 `table_id` 和类型序列存行 |
+| 大量 `VARCHAR` 自然主键（如学号、工号、课程编码），以及复合主键/唯一键（如 `先修(课程编码, 先修课程编码)`、`负责(辅导员工号, 班级编码, 任职开始日期)`） | SQL 层按 `TEXT` 存入；唯一性使用对应的多列 `BPlusTreeIndex`，键为按列顺序组成的元组；`PRIMARY KEY` 额外负责非空和唯一 | 使用现有 `key_types` 元组和 `BPlusTreeIndex`；无需新对象。SQL 表主键与 C++ 的整数 `RowId` 相互独立，C++ 表的 `table_id` 仍由 Python 分配 |
+| 同一个业务实体可有多条历史关系（负责同一班级多段任职）、先修双外键、选课记录多项复合唯一约束 | 数据字典记录列顺序、唯一键和索引；DML 时按现有“表操作 + 各索引操作”维护 | 无 API 改动；`NULL` 键、复合键和前缀查找已有规则 |
+| 注册申请的申请账号、审核账号、角色分别引用用户账号或角色；审核账号可空；审核人不得等于申请人 | 外键、自引用、空值语义与跨列 CHECK 都由 Python 的绑定/执行层校验；必要时使用唯一索引 | C++ 不识别“申请/审核”业务含义；可空 FK 不进入唯一索引键时直接存 `None` |
+| 大量 CHECK：学制/学分/容量/座位数/总教学周数 > 0；分数 0～100；评分 1～5；星期 1～7；节次 > 0；起周 ≤ 止周；状态与时间/审核字段一致等 | SQL 层解析 CHECK 表达式并在插入/更新时校验，不满足映射为 `23514`；文本状态用 `TEXT` + CHECK，不依赖 PostgreSQL ENUM | 无；C++ 只对列做类型和长度/精度层的 `TYPE_ERROR` |
+| `成绩截止时间`、`选课时间`、`退课时间`、`录入时间`、`修改时间`、`提交时间` 等无时区时间 | PostgreSQL 方言使用 `TIMESTAMP WITHOUT TIME ZONE`，绑定到 `TIMESTAMP_NTZ`；比较不做时区换算；`当前时间` 由 Python 的 `CURRENT_TIMESTAMP` 逻辑提供 | 新增 `TIMESTAMP_NTZ` 类型代码与自然时间比较；接口方法不变 |
+| `学制/年级/容量/座位数` 等原逻辑模型中的 `TINYINT/SMALLINT` 数值 | 在 PostgreSQL 方言下以 `SMALLINT/INTEGER` 表达并加非负 CHECK；统一映射到 C++ `INT`，64 位范围，SQL 层校验业务范围 | 无；沿用现有 `INT` |
+| `专业名称、班级、角色名称、权限(资源,操作)` 等唯一性；`用户账号.人员编号` 等 1:1 约束 | Python 数据字典保存唯一键；各唯一键建立一个 `unique=True` 的 B+ 树索引；`NULL` 唯一语义沿用 PostgreSQL | 无新接口，沿用唯一索引的 NULL 规则 |
+| 同一教室或教师在同一星期、节次、周段冲突；模型说明“由应用层事务或触发器校验” | 第一版由 Python 的串行事务执行检查（全局执行锁覆盖 `BEGIN…COMMIT`），不声明 PL/pgSQL 触发器支持；以后如加触发器，也先由 Python 调度 | 无；`db_hotpath` 不新增触发器解析/执行接口 |
+
+说明：应用团队资料中的 MySQL 8 示例 DDL 只用于表达关系模型，**不是本数据库的 SQL 方言**；落到本系统时按上面映射使用 PostgreSQL 类型和语法。视图本身只在 Python 展开，C++ 不存视图定义，也不会因为视图查询而重复创建基表。
 
 ## 3. 类型、行、键与比较规则
 
 ### 3.1 Python 边界类型
 
-`TypeCode` 是上表的七个大写字符串；`Scalar` 是 `None | bool | int | Decimal | str | bytes | date | datetime`；`Row` 是 `tuple[Scalar, ...]`；`Key` 也是 `tuple[Scalar, ...]`。位置固定，不能使用字典。
+`TypeCode` 是上表的八个大写字符串；`Scalar` 是 `None | bool | int | Decimal | str | bytes | date | datetime`；`Row` 是 `tuple[Scalar, ...]`；`Key` 也是 `tuple[Scalar, ...]`。位置固定，不能使用字典。
 
-- 存入某列的非空值必须与列的 `type_code` 完全匹配：`INT` 为 64 位有符号整数；`DECIMAL` 为有限 `Decimal`；`TEXT` 为 `str`；`DATE` 为 `date` 且不是 `datetime`；`TIMESTAMP` 为带时区 `datetime`；`BYTES` 为 `bytes`；`BOOL` 为 `bool`。NULL 用 `None`，C++ 不做列的可空性判断，SQL 层负责 NOT NULL。
+- 存入某列的非空值必须与列的 `type_code` 完全匹配：`INT` 为 64 位有符号整数；`DECIMAL` 为有限 `Decimal`；`TEXT` 为 `str`；`DATE` 为 `date` 且不是 `datetime`；`TIMESTAMP` 为带时区 `datetime`；`TIMESTAMP_NTZ` 为无时区 `datetime`；`BYTES` 为 `bytes`；`BOOL` 为 `bool`。NULL 用 `None`，C++ 不做列的可空性判断，SQL 层负责 NOT NULL。
 - 超出 int64、非有限 Decimal、类型不符、行长度不符均抛 `TYPE_ERROR`，且不能发生部分写入。
 - 行的返回值为新的 Python 元组；不可变。C++ 不保留对传入 Python 容器的引用。
 
@@ -125,6 +149,7 @@ Python 的 SQL 层至少实现以下 PostgreSQL 风格能力；不在清单内�
 | `TEXT` | UTF-8 字节序（C/POSIX collation） |
 | `DATE` | 日期时间顺序，早的在前 |
 | `TIMESTAMP` | 按归一化后的绝对时刻先后 |
+| `TIMESTAMP_NTZ` | 无时区的本地日期时间按日期、时间字段先后比较，不做时区换算 |
 | `BYTES` | 无符号字节字典序 |
 | NULL（仅排序或索引键允许时） | 按调用参数决定；索引内部统一排在所有非 NULL 值之后 |
 
@@ -132,7 +157,7 @@ Python 的 SQL 层至少实现以下 PostgreSQL 风格能力；不在清单内�
 
 ## 4. Engine：生命周期与存储事务
 
-接口签名见 [`db_hotpath.pyi`](interfaces/db_hotpath.pyi)。`db_hotpath` 是 C++ 扩展模块，`API_VERSION` 必须等于 `1`，`ENGINE_VERSION` 只用于诊断。
+接口签名见 [`db_hotpath.pyi`](interface/db_hotpath.pyi)。`db_hotpath` 是 C++ 扩展模块，`API_VERSION` 必须等于 `1`，`ENGINE_VERSION` 只用于诊断。
 
 ### 4.1 打开和关闭
 
@@ -236,7 +261,7 @@ sort_indices(keys: Sequence[Key], fields: Sequence[SortField], *, limit: int | N
 - 排序稳定：完全并列的两个键保持它们在 `keys` 中的相对顺序。稳定的规则是确定性排序，SQL 不因并列顺序获得额外保证。
 - 返回的是输入下标（`0..len(keys)-1`）的排列，Python 用它选择或重排原始行。无匹配返回空元组；`limit=0` 返回空元组；`limit` 为 `None` 返回全部下标；`limit` 为正整数时只返回排序后的前 `limit` 个下标。负 `limit` 抛 `INVALID_ARGUMENT`。
 - 每个键分量在非 NULL 值上必须同类；不同类型（如 `INT` 与 `DECIMAL`）抛 `TYPE_ERROR`，由 SQL 层先做显式转换。一个分量全是 `None` 时视为相等。不同行的键元组长度不一致、`fields` 长度不一致均抛 `INVALID_ARGUMENT`。
-- 比较规则与第 3.2 节相同：`BOOL`、64 位 `INT`、精确 `DECIMAL`、C collation 的 `TEXT`、`DATE`、归一化的带时区 `TIMESTAMP`、`BYTES`。不能用 Python 的 `sorted` 或 Python 比较回调替代 C++ 内层循环。
+- 比较规则与第 3.2 节相同：`BOOL`、64 位 `INT`、精确 `DECIMAL`、C collation 的 `TEXT`、`DATE`、归一化的带时区 `TIMESTAMP`、无时区 `TIMESTAMP_NTZ`、`BYTES`。不能用 Python 的 `sorted` 或 Python 比较回调替代 C++ 内层循环。
 - 要求 C++ 使用原生比较器，避免逐比较跨越 pybind11；对 `limit` 明显小于 `n` 的情况应使用部分排序/堆选择（目标 `O(n log k)`），而不是先排全部再切片。不得把 O(n log n) 之外的可避免 Python 工作放回 Python。
 
 ## 8. 错误契约与 SQLSTATE
@@ -299,7 +324,7 @@ DDL 的协调规则由 Python 负责：验证、分配 ID、在一个底层事�
 | H-02 | 打开与独占 | 新目录可 `Engine.open`；同目录第二个打开失败；`close` 后可重开；未关句柄操作抛 `CLOSED` |
 | H-03 | 事务与持久化 | `begin` 后插入，`rollback` 后消失；`commit` 后正常关闭并重开仍在；未提交内容在正常关闭时被回滚且重开不存在；不要求模拟掉电恢复 |
 | H-04 | 表操作 | 插入返回正整数 RID，RID 在提交/重开/更新后稳定且不复用；`get/update/delete/scan/count` 行为与第 5 节一致；事务内读到自己写入；`scan(limit)` 按 RID 升序 |
-| H-05 | 类型与批量 | 七种类型及 NULL 往返无精度损失；错误行整体拒绝；`insert_many` 中任一行类型错误时全部不插入；空序列正确 |
+| H-05 | 类型与批量 | 八种类型及 NULL 往返无精度损失；错误行整体拒绝；`insert_many` 中任一行类型错误时全部不插入；空序列正确 |
 | H-06 | 表重开与模式 | `open_table` 类型签名一致才成功；不一致 `SCHEMA_MISMATCH`；不存在 `NOT_FOUND`；drop 后正确关闭句柄 |
 | H-07 | 索引基本 | 唯一/非唯一插入、幂等重复 `(key,rid)`、删除不存在返回假、重开恢复；结果按 key 升序、NULL 最后、RID 升序 |
 | H-08 | 唯一与 NULL | 唯一索引相同非 NULL 键冲突且不修改，含 NULL 键的重复按 PostgreSQL 默认允许；批量冲突整批不生效 |
@@ -308,6 +333,7 @@ DDL 的协调规则由 Python 负责：验证、分配 ID、在一个底层事�
 | H-11 | 排序错误与性能 | 类型混用/长度错误抛 `TYPE_ERROR`/`INVALID_ARGUMENT`；大输入或小 limit 用 C++ 原生比较，行为正确且 GIL 释放 |
 | H-12 | 事务与索引原子性 | 表插入+索引插入后回滚，两者都恢复；索引唯一冲突时整次 `insert_many` 不改变；DDL create/drop 在 rollback 后不残留 |
 | H-13 | 串行/GIL/生命周期 | Python 不必在 C++ 上做线程同步；重计算期间 GIL 释放；`sort_indices` 可从不同线程并发；结果对象独立、关闭后不悬空 |
+| H-14 | 两种时间戳 | `TIMESTAMP` 保存带时区绝对时刻并按 UTC 比较；`TIMESTAMP_NTZ` 只接受无时区 `datetime`，按本地墙上时间比较，往返不丢微秒；把 aware 传入 `TIMESTAMP_NTZ` 或把 naïve 传入 `TIMESTAMP` 都抛 `TYPE_ERROR`；按时间排序的 NULL 规则正确 |
 
 Python 联调验收另需覆盖：SQL 解析和 PostgreSQL 方言规则、数据字典加载、约束到 SQLSTATE 的映射、查询结果正确性、网络会话和事务异常回滚。应用团队的学生表、选课规则等不在本接口验收内，除非他们明确要求作为上层 SQL 负载。
 
