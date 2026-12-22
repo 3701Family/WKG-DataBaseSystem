@@ -106,6 +106,7 @@ from db_service.sql.nodes import (
     SavepointStmt,
     SelectStmt,
     SetStmt,
+    SetOpStmt,
     UniqueConstraint,
     UpdateStmt,
 )
@@ -178,6 +179,8 @@ class SqlExecutor:
                 rows=rows,
                 affected_rows=None,
             )
+        if isinstance(ast, SetOpStmt):
+            return self._execute_setop(ast, params)
         if isinstance(ast, InsertStmt):
             self._authorize_table(ast.table, "INSERT")
             return self._execute_insert(ast, params)
@@ -224,6 +227,55 @@ class SqlExecutor:
         raise SqlError(
             sql_errors.FEATURE_NOT_SUPPORTED,
             f"statement type {type(ast).__name__} is not supported",
+        )
+
+    def _execute_setop(self, stmt: Any, params: list[Any]) -> ExecutionResult:
+        def run(node):
+            if isinstance(node, SetOpStmt):
+                bound, rows = run(node.left)
+                right_bound, right_rows = run(node.right)
+                if len(bound.output_types) != len(right_bound.output_types):
+                    raise SqlError(
+                        sql_errors.SYNTAX_ERROR,
+                        "each set-operation query must have the same number of columns",
+                    )
+                for left_type, right_type in zip(bound.output_types, right_bound.output_types):
+                    if left_type.code != right_type.code:
+                        raise SqlError(
+                            sql_errors.DATATYPE_MISMATCH,
+                            "set-operation columns have incompatible types",
+                        )
+                if node.kind == "union":
+                    combined = list(rows) + list(right_rows)
+                elif node.kind == "intersect":
+                    right_set = set(right_rows)
+                    combined = [row for row in rows if row in right_set]
+                else:
+                    right_set = set(right_rows)
+                    combined = [row for row in rows if row not in right_set]
+                if not node.all:
+                    seen = set()
+                    unique = []
+                    for row in combined:
+                        if row not in seen:
+                            seen.add(row)
+                            unique.append(row)
+                    combined = unique
+                return bound, combined
+            binder = Binder(self.catalog, params, self.context)
+            bound = binder.bind_select(node)
+            self.planner.plan(bound)
+            return bound, self._execute_select(bound)
+
+        bound, rows = run(stmt)
+        return ExecutionResult(
+            kind="rows",
+            columns=[
+                OutputColumn(p.name, p.type.code, p.type.type_name)
+                for p in bound.projections
+            ],
+            rows=rows,
+            affected_rows=None,
         )
 
     # -- SELECT execution ----------------------------------------------

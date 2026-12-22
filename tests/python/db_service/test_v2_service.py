@@ -232,3 +232,23 @@ def test_v2_alter_table_rebuild_actions(v2):
     assert client.execute(admin, "SELECT a, c FROM alt2")[1]["rows"] == [[1, 5]]
     assert client.execute(admin, "ALTER TABLE alt2 DROP COLUMN label")[0] == 200
     assert client.execute(admin, "SELECT * FROM alt2 ORDER BY a")[1]["rows"] == [[1, 5]]
+
+
+def test_v2_set_operations(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    for sql in (
+        "CREATE TABLE s1 (a INT)",
+        "CREATE TABLE s2 (a INT)",
+        "INSERT INTO s1 VALUES (1), (2)",
+        "INSERT INTO s2 VALUES (2), (3)",
+    ):
+        assert client.execute(admin, sql)[0] == 200
+    status, result = client.execute(admin, "SELECT a FROM s1 UNION SELECT a FROM s2")
+    assert status == 200 and sorted(result["rows"]) == [[1], [2], [3]]
+    status, result = client.execute(admin, "SELECT a FROM s1 UNION ALL SELECT a FROM s2")
+    assert status == 200 and sorted(result["rows"]) == [[1], [2], [2], [3]]
+    status, result = client.execute(admin, "SELECT a FROM s1 INTERSECT SELECT a FROM s2")
+    assert status == 200 and result["rows"] == [[2]]
+    status, result = client.execute(admin, "SELECT a FROM s1 EXCEPT SELECT a FROM s2")
+    assert status == 200 and result["rows"] == [[1]]

@@ -171,6 +171,14 @@ class SelectStmt:
     for_update: bool = False
 
 
+@dataclass
+class SetOpStmt:
+    kind: str  # union / intersect / except
+    all: bool
+    left: Any
+    right: Any
+
+
 # ---------------------------------------------------------------------------
 # DML
 # ---------------------------------------------------------------------------
