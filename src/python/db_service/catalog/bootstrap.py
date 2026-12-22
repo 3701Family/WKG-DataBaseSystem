@@ -23,12 +23,15 @@ _logger = logging.getLogger("db_service.catalog")
 class CatalogBootstrap:
     def __init__(self, gateway: EngineGateway) -> None:
         self.gateway = gateway
+        self._needs_migration = False
 
     def load(self) -> Catalog:
         status = self.gateway.probe_table(DICTIONARY_TABLE_ID, DICTIONARY_COLUMN_TYPES)
         if status == "ok":
             catalog = self._load_existing()
             self._verify_physical(catalog)
+            if self._needs_migration:
+                self._persist_migration(catalog)
             return catalog
         if status == "mismatch":
             raise ConsistencyError(
@@ -64,9 +67,32 @@ class CatalogBootstrap:
             payload = json.loads(row[1])
         except (ValueError, TypeError) as exc:
             raise ConsistencyError("dictionary root payload is not valid JSON") from exc
+        self._needs_migration = payload.get("version") == 1
         catalog = catalog_from_dict(payload)
         catalog.dict_rid = rid
         return catalog
+
+    def _persist_migration(self, catalog: Catalog) -> None:
+        """Persist an in-place v1→v2 dictionary upgrade in one Engine transaction."""
+
+        self.gateway.begin()
+        try:
+            write_catalog_row(self.gateway, catalog)
+            self.gateway.commit()
+        except BaseException:
+            try:
+                if self.gateway.in_transaction:
+                    self.gateway.rollback()
+            except Exception:
+                _logger.exception("failed to roll back catalog migration")
+            finally:
+                try:
+                    self.gateway.invalidate_handles()
+                except Exception:
+                    pass
+            raise
+        self._needs_migration = False
+        _logger.info("migrated data dictionary to catalog version %s", catalog.version)
 
     def _verify_physical(self, catalog: Catalog) -> None:
         expected_tables = {DICTIONARY_TABLE_ID} | {
