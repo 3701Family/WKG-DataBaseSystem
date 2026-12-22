@@ -2,13 +2,14 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v2.0（框架 v2.0 基线） |
+| 文档版本 | v2.0（按 2026-12-22 修订后的框架重规划） |
 | 编写日期 | 2026-12-22 |
 | 定位 | 框架 v2.0 的 `/api/v2` 对外 HTTP/JSON 协议 |
 | 传输方式 | HTTP/1.1 + UTF-8 JSON；TLS 可选或由反向代理终止 |
 | 默认监听端口 | `12224`（实际 host、port 由部署配置决定） |
 | 接口根路径 | `/api/v2` |
 | 前置版本 | [Communication-Protocol.md](Communication-Protocol.md) v1.4（仅 `/api/v1` 兼容路由使用） |
+| 框架依据 | [Python-Service-Architecture-v2.md](Python-Service-Architecture-v2.md)（含 WAL/fsync/恢复/备份要求） |
 | 配套底层契约 | [Python-Cpp_InterfaceDesign-v2.md](Python-Cpp_InterfaceDesign-v2.md) |
 | SQL 方言 | PostgreSQL 风格受支持子集；v2 能力范围见第 8 节 |
 
@@ -21,12 +22,16 @@
 2. 创建会话需要用户名/密码认证；会话记录 `current_user`、`roles`、`tx_state`、`busy`。
 3. `GET /health` 增加 `capabilities` 对象，声明当前运行实例真实可用的能力。
 4. 新增保存点、只读事务、隔离级别声明、用户/角色/GRANT、schema、ALTER TABLE、序列、
-   触发器、函数、系统目录、会话参数和列级加密等 SQL 语义。
+   触发器、函数、非递归 CTE、系统目录、会话参数、列级权限和加密等 SQL 语义。
 5. 权限不足是 `SQL_ERROR` + SQLSTATE `42501`；认证失败是新的 HTTP 401 错误 `AUTH_FAILED`。
 6. `/api/v1` 兼容路由**默认关闭**；只有部署配置显式启用才保留 v1.4 行为（不认证），
    不得在对外部署中默认开启。
-7. v2.0 不新增 HTTP 路由；仍只有五个接口。用户、角色、GRANT 通过 SQL 完成，备份/密钥由运维配置。
+7. v2.0 不新增 HTTP 路由；仍只有五个接口。用户、角色、GRANT 通过 SQL 完成，备份恢复通过运维编排；
+   `/health` 新增恢复状态，`capabilities` 新增 `column_privileges` 与 `crash_recovery`。
 8. 没有新增 SQL 标量 `type_code`；列级密文使用已有 `BYTES`/`TEXT` 列。
+9. **断电保护是 v2.0 强制能力**：`COMMIT` 返回成功前 Engine 必须完成 WAL `fsync`；启动必须完成 REDO/UNDO
+   并如实报告 `clean`/`recovered`。没有崩溃恢复的 Engine 不能作为完整的 v2.0 服务就绪。
+   本协议不暴露任何可绕过 WAL 的“快速提交”选项。
 
 ## 2. 基本约定
 
@@ -66,13 +71,15 @@
 
 ### `GET /api/v2/health`
 
-不需要会话，不执行 SQL，不受当前事务或 `DB_BUSY` 影响。只有 Engine 已打开、数据字典已加载/迁移、
-认证子系统及 KeyProvider 初始化完成、服务能够创建会话时才返回 200：
+不需要会话，不执行 SQL，不受当前事务或 `DB_BUSY` 影响。只有 Engine 已打开并完成启动恢复
+（`recovery_status` 为 `clean` 或 `recovered`）、数据字典已加载/迁移、认证子系统及 KeyProvider
+初始化完成、服务能够创建会话时才返回 200：
 
 ```json
 {
   "status": "ok",
   "protocol_version": 2,
+  "recovery_status": "clean",
   "limits": {
     "max_request_bytes": 1048576,
     "max_rows": 10000,
@@ -85,11 +92,13 @@
     "functions": true,
     "auth": true,
     "privileges": true,
+    "column_privileges": true,
     "system_catalog": true,
     "savepoints": true,
+    "crash_recovery": true,
     "column_encryption": true,
     "storage_encryption": false,
-    "backup": false
+    "backup": true
   }
 }
 ```
@@ -105,13 +114,25 @@
 | `functions` | 支持 SQL 标量函数、过程函数和 `SECURITY INVOKER/DEFINER` |
 | `auth` | 用户名/密码登录、登出和用户状态管理可用 |
 | `privileges` | 角色、GRANT/REVOKE、属主及对象级权限检查可用 |
+| `column_privileges` | 列级 SELECT/UPDATE 权限与列授权可用（与 `privileges` 分开如实声明） |
 | `system_catalog` | 只读 `information_schema` 视图和 `SHOW`/`SET` 会话参数可用 |
 | `savepoints` | `SAVEPOINT`/`ROLLBACK TO`/`RELEASE` 可用 |
+| `crash_recovery` | Engine 提供 WAL + fsync/FlushFileBuffers + REDO/UNDO 恢复且已完成启动恢复；**v2.0 完整就绪必须为 true**。缺失时服务不得进入正常服务状态，不能以 Python 定时快照冒充 |
 | `column_encryption` | 列级加密函数已启用且已配置至少一个 KeyProvider/密钥；否则为 false |
-| `storage_encryption` | 当前运行实例以 `db_hotpath` API v2 的加密方式打开数据目录时为 true；仅 API v1、明文打开或未配置要求加密时为 false |
-| `backup` | 服务端备份能力已启用时为 true；v2.0 不定义备份 HTTP 路由，默认 false |
+| `storage_encryption` | Engine 支持透明存储加密且当前以加密方式打开数据目录时为 true；不支持/未配置时为 false，不得谎报 |
+| `backup` | Python 备份编排（冷备/已协商的热备）已启用时为 true；v2.0 不定义备份 HTTP 路由，冷备可用时可以且应当为 true |
 
-未就绪、停服、Engine 终态关闭、字典/迁移失败或初始管理员尚未引导完成时返回 503：
+`recovery_status` 只能出现在 200 响应中且只有两个值：
+
+- `clean`：本次启动不需要恢复（上次干净关闭或全新数据库）；
+- `recovered`：启动时已成功执行 WAL REDO/UNDO 并完成一致性校验，随后才返回 200。
+
+`recovery_failed` 不可返回 200：WAL 损坏、恢复失败或页校验失败时 Engine 进入终态关闭，服务绝不进入
+就绪状态、不创建会话、不执行 SQL。普通部署不开放业务端口；仅管理用的健康端点（若部署启动）
+只能返回 503 `SERVICE_UNAVAILABLE`。不得重试 COMMIT 或让客户端继续写同一数据库。
+
+未就绪、停服、Engine 终态关闭、恢复失败、缺少 `crash_recovery`、字典/迁移失败或初始管理员尚未引导
+完成时返回 503：
 
 ```json
 {
@@ -329,6 +350,10 @@
   每个口令独立随机盐）；禁止明文、可逆加密或在任何响应/日志中回显。
 - 角色成员关系支持 `GRANT role TO user_or_role` / `REVOKE role FROM ...`；
   权限按直接/递归角色成员关系和对象属主计算。循环授权不得导致无限递归。
+- 支持 `SET [SESSION|LOCAL] ROLE role_name` / `SET ROLE NONE` / `RESET ROLE`：只能切换到登录用户
+  已被授予的角色（或 NONE 回到登录身份），`current_user`/`CURRENT_USER` 反映当前有效角色，授权仍按
+  当前 Catalog 与角色递归成员关系计算。切换到未授予角色返回 `42501`；会话创建响应中的 `current_user`
+  是登录身份，后续 `SET ROLE` 仅改变本会话授权上下文。无权使用 `SET ROLE` 的会话不能借角色继承越权。
 
 ### 7.2 GRANT/REVOKE 与对象权限
 
@@ -336,6 +361,8 @@
 
 - schema 的 `USAGE`/`CREATE`（使用对象/在 schema 创建对象）；
 - 表/视图的 `SELECT`/`INSERT`/`UPDATE`/`DELETE`；
+- 表/视图的**列级权限** `SELECT(col,...)` / `UPDATE(col,...)`；与表级权限分开存储为 ColumnGrant，
+  仅授予指定列，不能通过列级授权获得 INSERT/DELETE/表级全列权限；
 - 序列的 `USAGE`（`nextval`/`currval`）和 `UPDATE`（`setval` 若支持）；
 - 函数的 `EXECUTE`；
 - 密钥的 `USAGE`（列级 `encrypt`/`decrypt` 的密钥访问）。
@@ -347,6 +374,8 @@ GRANT privilege [, ...] ON [TABLE|VIEW|SEQUENCE|SCHEMA|FUNCTION|KEY] object TO g
 REVOKE [GRANT OPTION FOR] privilege [, ...] ON ... FROM grantee [, ...] [CASCADE|RESTRICT];
 GRANT role [, ...] TO user_or_role [, ...];
 REVOKE role [, ...] FROM user_or_role [, ...];
+GRANT SELECT (col_a, col_b), UPDATE (col_b) ON TABLE table_name TO grantee [, ...] [WITH GRANT OPTION];
+REVOKE [GRANT OPTION FOR] SELECT (col_a) ON TABLE table_name FROM grantee [, ...];
 ```
 
 - 对象创建者成为 OWNER；OWNER 和 `wkg_admin` 成员隐含拥有全部权限；默认不授予 PUBLIC 或匿名访问。
@@ -355,6 +384,9 @@ REVOKE role [, ...] FROM user_or_role [, ...];
 - 权限在每次解析/执行时按 Catalog 当前状态重新检查；会话创建响应中的 `roles` 只是快照。
 - 权限不足是 SQL 错误：HTTP 400、`error.code="SQL_ERROR"`、`sqlstate="42501"`；在 `active`
   显式事务中失败后 `tx_state="aborted"`，自动提交模式下该语句整体回滚并保持 `none`。
+- 列级权限检查点：SELECT 投影/WHERE/GROUP/ORDER 中引用无权限列必须返回 `42501`；
+  UPDATE 的 SET/WHERE 引用无权限列也返回 `42501`；表级 SELECT/UPDATE 仍覆盖全部列。列权限通过
+  `GRANT/REVOKE ... (column)` 动态生效，`health.capabilities.column_privileges` 必须如实报告。
 - 对不存在对象的探测不得泄露对象内容；对象不存在与权限不足可按 PostgreSQL 惯例分别
   `42P01`/`42703`/`42501`，但错误文本不得包含受保护的数据。
 
@@ -431,6 +463,9 @@ REVOKE role [, ...] FROM user_or_role [, ...];
 - 集合运算 `UNION`、`INTERSECT`、`EXCEPT` 及对应的 `ALL` 形式；不带 `ALL` 默认去重，
   `ALL` 保留重复，NULL 按相等参与去重，语义按 PostgreSQL。
 - 子查询支持标量、`IN (SELECT ...)`、`EXISTS`、派生表和相关引用；结果类型/空值规则沿用 v1。
+- 支持**非递归** `WITH [RECURSIVE 省略] name [(columns)] AS (SELECT ...) [, ...] SELECT ...`；
+  CTE 是查询内临时命名结果，可被主查询多次引用，不写入 Catalog；CTE 内 DML、递归
+  `WITH RECURSIVE`、物化提示不在 v2.0 范围（`0A000`）。CTE 内的权限检查与展开后的查询相同。
 - 表达式支持 `CASE`（简单/搜索式）、`COALESCE`、`NULLIF`、`CAST`/`::`（第 6 节类型）、
   `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`、`[NOT] IN/BETWEEN/LIKE`、`AND/OR/NOT`、
   算术/比较/字符串连接 `||`；NULL 三值逻辑和整数/精确 DECIMAL 规则沿用 v1。
@@ -442,6 +477,8 @@ REVOKE role [, ...] FROM user_or_role [, ...];
     `replace`、`concat`、`position`；
   - 数学：`abs`、`ceil/ceiling`、`floor`、`round`、`trunc`、`mod`、`power`；
   - 日期时间：`CURRENT_DATE`、`CURRENT_TIMESTAMP`、`LOCALTIMESTAMP`、`EXTRACT`、`date_trunc`；
+  - 会话身份：`CURRENT_USER`（返回当前有效角色/登录身份，受 `SET ROLE` 影响）、
+    `SESSION_USER`（登录身份，可选实现）；未实现时能力不得谎报。
   - 类型转换/空值：`CAST`、`COALESCE`、`NULLIF`。
   函数参数/返回类型按重载解析，未支持函数返回 `42883`，不对字符串/数值做隐式危险转换。
 - 不支持（除非 capability 明确声明）的窗口函数、递归 CTE、`MERGE`、`COPY`、`DO`、PL/pgSQL
@@ -450,7 +487,9 @@ REVOKE role [, ...] FROM user_or_role [, ...];
 ### 8.6 视图、函数与触发器
 
 - 视图 `CREATE VIEW name AS SELECT ...`、`DROP VIEW [IF EXISTS] name [CASCADE|RESTRICT]`；
-  视图只读，查询时由 Python 按 Catalog 定义展开；依赖视图/基表删除受 `RESTRICT/CASCADE` 管理。
+  视图只读，查询时由 Python 按 Catalog 定义展开；支持视图定义中引用 `CURRENT_USER` 等会话函数
+  作为会话过滤，权限仍由当前用户/视图所有者与调用者规则决定；依赖视图/基表删除受
+  `RESTRICT/CASCADE` 管理。
 - 函数：
 
   ```sql
@@ -567,10 +606,14 @@ SQL：`SAVEPOINT name;`、`ROLLBACK TO [SAVEPOINT] name;`、`RELEASE [SAVEPOINT]
 
 ### 9.3 隔离级别与只读事务
 
-- v2 仍是全局串行执行，不提供 MVCC/并发快照/行锁/死锁检测。接受
+- v2 仍是全局串行执行，不提供 MVCC/并发快照或并发写事务；接受
   `SET TRANSACTION ISOLATION LEVEL READ COMMITTED|REPEATABLE READ|SERIALIZABLE` 及
   `START TRANSACTION READ ONLY`/`SET TRANSACTION READ ONLY`/`READ WRITE` 声明；声明都按全局
   串行化语义处理，不冒充并发隔离。
+- 新 `LockManager` 提供表锁/行锁逻辑语义与 `SELECT ... FOR UPDATE`：显式事务中查询到的行被本会话
+  持有行锁，表锁在相应语句/事务期间生效，至 COMMIT/ROLLBACK/删除会话释放；在全局
+  `ExecutionGate` 单 owner 下锁请求不会与其它会话真实竞争，不能因此声称支持并发读写或 MVCC。
+  `SELECT ... FOR UPDATE` 为只读事务时返回 `25006` 并使事务进入 `aborted`。
 - `READ ONLY` 事务中写表、序列、DDL、GRANT/REVOKE、触发器等写操作返回 `SQL_ERROR`，
   `sqlstate="25006"`，并使事务进入 `aborted`；`SELECT`、事务命令、保存点回滚仍允许。
   在 `none` 状态写语句照常自动提交；会话级/事务级只读设置按 PostgreSQL 语义生效。
@@ -588,7 +631,23 @@ SQL：`SAVEPOINT name;`、`ROLLBACK TO [SAVEPOINT] name;`、`RELEASE [SAVEPOINT]
 - 实际 C++ 调用由 Python EngineGateway 的短引擎级锁串行化；**禁止跨 HTTP 请求长期持线程锁**。
 - `DB_BUSY`/`SESSION_BUSY` 是协议层并发错误，不是 SQL 错误，不使事务 `aborted`。
 
-### 9.5 错误结构、状态码与 SQLSTATE
+### 9.5 断电、WAL 与提交可见性（强制）
+
+- `COMMIT` 返回 200 且 `tx_state="none"` 之前，C++ Engine 必须将本次事务的 WAL 记录（含提交记录）
+  持久化：写入并完成 `fsync`/Windows `FlushFileBuffers`；fsync 失败必须返回错误，不能报告提交成功。
+  Engine 可自行选择 WAL/redo/undo/影子页实现，但必须保证已提交事务在进程强杀或断电后重开可恢复。
+- 未提交事务（`active`、`aborted`、网络断开未 COMMIT、进程崩溃）在重开后不得生效；成功提交后
+  数据、索引、Catalog 元数据/DDL 必须一起保留。恢复必须幂等，不重复应用已提交修改。
+- `Engine.commit()` 返回 500 `INTERNAL_ERROR` 时结果未知；客户端**不得自动重试 COMMIT/ROLLBACK**，
+  必须用新会话查询数据核对。HTTP/IPC 响应丢失或网络超时同样不能推断提交成功或失败。
+- 启动恢复成功（`clean` 或 `recovered`）前 `/health` 不返回 200；`recovered` 必须已完成
+  REDO/UNDO、索引/目录一致性验证。`recovery_failed`、WAL 损坏或页校验失败时全部会话失效、
+  服务停止写服务并保持 503；不允许以 Python 定时复制/快照冒充 WAL 或断电保护。
+- Engine 的 `IO_ERROR`/`INTERNAL_ERROR`/`CLOSED` 或任何使 Engine 终态关闭的失败，处理同 v1：
+  全部会话失效、`/health` 503；只有重新启动并成功恢复后才能接受新会话。
+- 关机/checkpoint 过程中断电必须仍可在下次启动恢复；checkpoint/截断日志不能早于其 WAL 持久化。
+
+### 9.6 错误结构、状态码与 SQLSTATE
 
 所有 HTTP 非 2xx 响应体统一：
 
@@ -649,27 +708,33 @@ HTTP 与 `error.code`：
   SQL 文本可记录为审计摘要但不得把绑定参数中的敏感值直接落日志。
 - TLS 可选：配置证书/私钥/最低 TLS 版本；支持通过反向代理终止时服务只监听回环/受信内网。
   协议不提供自动重定向或 CORS 自动放行；v2.0 不实现用户注册/密码找回/令牌/OAuth/OIDC。
-- 存储透明加密是 Python 按 `Python-Cpp_InterfaceDesign-v2.md` 的 API v2 可选能力协商结果；
-  API v1 或无密钥时 `storage_encryption` 必须如实 false。若部署要求透明存储加密而引擎不支持，
-  启动失败/健康 503，不得悄悄明文运行；Python 层不得声称 OS/卷加密或列级加密等于透明存储加密。
+- 存储透明加密按 `Python-Cpp_InterfaceDesign-v2.md` 的 Engine 能力协商；Engine 不支持或未以密钥打开时
+  `storage_encryption` 必须如实 false。若部署要求透明存储加密而引擎不支持，启动失败/健康 503，
+  不得悄悄明文运行；Python 层不得声称 OS/卷加密或列级加密等于透明存储加密。
 
 ## 11. 启动、关闭、迁移与就绪
 
 1. 解析配置（host/port/data_dir/limits/TLS/KeyProvider/是否要求存储加密/是否启用 legacy v1）。
-2. `Engine.open(data_dir)`（必要时按 API v2 传入密钥）；失败/一致性错误则服务不开放端口或 `/health` 503。
+2. `Engine.open(data_dir)`（必要时传入存储加密密钥）自动执行 WAL 恢复。Engine 必须声明/提供
+   `crash_recovery`；返回 `clean` 或 `recovered` 后才继续。无崩溃恢复能力、`recovery_failed`、
+   恢复中 WAL/页损坏或 I/O 失败：不得启动正常业务服务，不加载可写 Catalog，记录诊断，保持不可用
+   （管理健康端点只能 503）；原目录保留供取证/恢复，不自动重写破坏现场。
 3. 加载并校验数据字典；CatalogVersion=1→2 在单 Engine 事务中迁移，失败回滚并保持未就绪。
-4. 初始化认证用户/角色（首次管理员由运维配置），会话、ExecutionGate、TransactionManager 等。
-5. 启动 HTTP（可选 TLS），就绪后 `/api/v2/health` 返回 200。
+4. 初始化认证用户/角色（首次管理员由运维配置）、Session/Gate/Transaction/Lock/RecoveryCoordinator。
+5. 启动 HTTP（可选 TLS），就绪后 `/api/v2/health` 返回 200，带 `recovery_status` 和完整 capabilities。
 
 停止时：停止接收新请求 → 等待/拒绝新会话 → 回滚并关闭全部会话、释放执行权 → 关闭表/索引句柄 →
-`Engine.close()` → 释放端口/资源。服务重启后内存会话全部消失，旧 `session_id` 返回 404；
-已提交数据按 Engine 提交边界保留，未提交事务不生效。用户禁用/删除、全部会话失效和终态关闭使
-`/health` 503 / 旧会话 404 的规则同 v1.4。
+可选 checkpoint（不得早于 WAL 持久化）→ `Engine.close()`（保证已提交持久化、未提交回滚）→ 释放端口。
+服务重启后内存会话全部消失，旧 `session_id` 返回 404；已提交数据/DDL 保留，未提交事务不生效
+（无论干净关闭还是强制断电）。用户禁用/删除、全部会话失效和终态关闭使 `/health` 503 / 旧会话 404
+的规则同 v1.4。
 
 ## 12. v2.0 验收检查清单
 
 - **V2-01 健康与能力**：`/api/v2/health` 返回 `protocol_version=2`、完整 `limits`、
-  全部 11 个 capability 键且值随运行实例真实变化；API v1 引擎/明文目录 `storage_encryption=false`。
+  13 个 capability 键（含 `column_privileges`、`crash_recovery`）且值随运行实例真实变化；
+  `recovery_status` 为 `clean`/`recovered`；明文/不支持时 `storage_encryption=false`；
+  缺少 `crash_recovery` 时不得返回 200。
 - **V2-02 认证**：正确密码 201；错误密码、不存在用户、禁用用户均为 401 `AUTH_FAILED`/`28P01`
   且不创建会话/不泄露用户存在；缺字段/未知字段 400；密码不进入响应/日志。
 - **V2-03 会话**：响应含 `current_user`、`roles`、`tx_state`；`DELETE` 204/404；
@@ -679,6 +744,8 @@ HTTP 与 `error.code`：
   协议/绑定错误分层一致。
 - **V2-05 权限**：无 SELECT/INSERT/UPDATE/DELETE/USAGE/EXECUTE/KEY 权限返回 400 `SQL_ERROR`/`42501`；
   active 中失败 → `aborted`，自动提交失败 → `none`；OWNER/`wkg_admin` 可通过；GRANT/REVOKE 动态生效。
+- **V2-05b 列级权限 / SET ROLE**：列级 SELECT/UPDATE 授权只允许目标列，未授权列引用返回 `42501`；
+  `SET ROLE`/`RESET ROLE` 只能切换已授予角色，`CURRENT_USER` 与权限随之改变。
 - **V2-06 用户/角色 DDL**：CREATE USER/ROLE、ALTER USER 改密/禁用、DROP 级联/限制、
   role membership 和 GRANT OPTION 生效，无权限授权被拒绝。
 - **V2-07 DDL/ALTER**：`ALTER TABLE` 增删列、改型、默认/NOT NULL/约束、重命名、
@@ -690,7 +757,8 @@ HTTP 与 `error.code`：
 - **V2-10 只读与隔离**：READ ONLY 事务写入 25006 → aborted；隔离级别声明不冒充 MVCC；
   COMMIT/ROLLBACK 状态转换及 DB_BUSY 仍正确。
 - **V2-11 查询**：RIGHT/FULL/CROSS JOIN、UNION/INTERSECT/EXCEPT、CASE/COALESCE/NULLIF/CAST、
-  INSERT SELECT、基础函数、聚合/HAVING/ORDER BY/子查询语义；未支持语法 0A000。
+  INSERT SELECT、非递归 WITH/CTE、CURRENT_USER、基础函数、聚合/HAVING/ORDER BY/子查询语义；
+  未支持语法 0A000。
 - **V2-12 视图/函数/触发器**：只读视图与依赖；函数重载/默认参数/SECURITY DEFINER；
   BEFORE/AFTER、行级/语句级、NEW/OLD、触发器内禁止事务控制 2D000、递归上限 54001、
   失败使语句失败/显式事务 aborted。
@@ -699,18 +767,30 @@ HTTP 与 `error.code`：
 - **V2-14 列级加密**：有 KeyProvider 时 encrypt/decrypt 往返、NULL、随机 nonce 不同密文、
   篡改/错密钥 22000、无 USAGE 42501、未知密钥 42704；密文列查询索引按字节语义，
   明文不泄露；无 KeyProvider 时 capability=false / 0A000。
-- **V2-15 存储加密**：API v1 能力 false 且正常运行；API v2 正确密钥 true、无/错密钥错误；
-  密钥不泄日志；配置要求但引擎不支持时启动失败/health 503。
+- **V2-15 存储加密（可选）**：Engine 支持时正确密钥 true、无/错密钥错误；支持但未用密钥时 false、
+  不支持时 false；密钥不泄日志；配置要求但引擎不支持时启动失败/health 503；
+  存储加密 false 不得影响已具备 `crash_recovery` 的 v2.0 正常运行。
 - **V2-16 并发与故障**：SESSION_BUSY、DB_BUSY + Retry-After、`/health` 不受 DB_BUSY、
   客户端断连不影响会话、INTERNAL_ERROR 后全部会话 404 + health 503、旧 v1 路由默认 404
   但显式 legacy 开启后行为等于 v1.4。
+- **V2-17 断电保护（强制）**：在已提交 COMMIT 返回成功后、未提交事务执行中、WAL 写入/fsync/
+  checkpoint/关闭各阶段强杀进程或模拟掉电，重开必须得到全部已提交数据、无未提交数据、索引与
+  Catalog 一致；WAL 尾部截断/校验失败/recovery_failed 拒绝就绪且 `/health` 503；
+  fsync 失败时 COMMIT 不得报告成功；网络断开不能推断提交结果。
+- **V2-18 备份恢复编排**：冷备（取得执行权→关闭/回滚会话→Engine.close→复制→重开）与恢复
+  （停服→替换目录→Engine.open/恢复→Catalog 校验→就绪）测试；恢复后数据、索引、权限/目录一致；
+  备份失败不得留下可写的半状态；热备仅在 Engine 声明能力时允许。
 
 ## 13. v2.0 明确不包含
 
 - 不是 PostgreSQL wire protocol，不支持 `psql`/libpq 直连或完整 `pg_catalog`；
 - 无匿名注册、OAuth/OIDC、JWT/API 令牌、GRANT 以外的细粒度角色安全策略；
-- 无 MVCC/并发事务/行锁/死锁检测/真正可串行化快照隔离；无 WAL/崩溃恢复/时间点恢复；
+- 无 MVCC/并发写事务/死锁检测/真正并发快照隔离；`LockManager` 提供逻辑表/行锁和
+  `SELECT ... FOR UPDATE` 语义，实际由全局串行/ExecutionGate 兜底，不是并发 B+ 树；
+- **断电保护是 v2.0 强制项**：必须有 C++ Engine 的 WAL/fsync/REDO-UNDO/checkpoint/恢复状态与验证；
+  不支持「无 WAL 的 v2 正常就绪」；不提供时间点恢复（PITR）、任意时刻日志归档或跨库分布式恢复；
 - 无完整 PL/pgSQL、窗口函数、递归 CTE、外部数据类型、扩展、触发器之外的存储过程机制；
-- 无备份/恢复 HTTP 路由（`capabilities.backup` 仅能力提示，v2.0 默认 false）；
-- 无页级存储透明加密的强制要求：它由 `db_hotpath` API v2 可选扩展提供，缺失时如实报 false；
+- 无备份/恢复 HTTP 路由；Python 负责冷备/恢复编排和断电后一致性校验，热备/物理备份按 Engine 能力协商；
+  备份能力默认应启用（`backup=true`），不定义线上 HTTP 备份端点；
+- 无页级存储透明加密的强制要求：它是可选 Engine 能力，缺失时如实报 false；
 - 无具体应用表、业务规则或业务接口；调用方通过 SQL 建立自己的 schema/对象并自行授权。
