@@ -216,3 +216,19 @@ def test_v2_set_role_and_outer_joins(v2):
     )
     assert status == 200
     assert result["rows"] == [[1, 1], [None, 2]]
+
+
+def test_v2_alter_table_rebuild_actions(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE alt (a INT PRIMARY KEY, b TEXT)")[0] == 200
+    assert client.execute(admin, "INSERT INTO alt VALUES (1, 'x')")[0] == 200
+    assert client.execute(admin, "ALTER TABLE alt ADD COLUMN c INT DEFAULT 5")[0] == 200
+    assert client.execute(admin, "SELECT a, b, c FROM alt")[1]["rows"] == [[1, "x", 5]]
+    assert client.execute(admin, "ALTER TABLE alt RENAME COLUMN b TO label")[0] == 200
+    assert client.execute(admin, "SELECT label FROM alt")[1]["rows"] == [["x"]]
+    assert client.execute(admin, "ALTER TABLE alt ALTER COLUMN c SET NOT NULL")[0] == 200
+    assert client.execute(admin, "ALTER TABLE alt RENAME TO alt2")[0] == 200
+    assert client.execute(admin, "SELECT a, c FROM alt2")[1]["rows"] == [[1, 5]]
+    assert client.execute(admin, "ALTER TABLE alt2 DROP COLUMN label")[0] == 200
+    assert client.execute(admin, "SELECT * FROM alt2 ORDER BY a")[1]["rows"] == [[1, 5]]

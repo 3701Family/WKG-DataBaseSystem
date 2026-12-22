@@ -384,6 +384,7 @@ class AlterTableStmt:
     new_name: str | None = None
     type_spec: TypeSpec | None = None
     default_expr: Any | None = None
+    default_sql: str | None = None
     constraint: Any | None = None
     constraint_name: str | None = None
     if_exists: bool = False
