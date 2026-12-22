@@ -55,7 +55,8 @@ std::int64_t TableStore::insert(Row row) {
     ++data_->next_rid;
     engine_->rid_highwater_dirty_ = true;
     const std::size_t undo_size = engine_->undo.size();
-    engine_->undo.push_back(UndoRecord{UndoKind::ERASE_ROW, data_, rid, {}});
+    engine_->undo.push_back(
+        UndoRecord{.kind = UndoKind::ERASE_ROW, .table = data_, .rid = rid});
     try {
         const auto [position, inserted] =
             data_->rows.emplace(rid, std::move(row));
@@ -108,7 +109,7 @@ std::vector<std::int64_t> TableStore::insert_many(std::vector<Row> rows) {
                 static_cast<std::int64_t>(data_->next_rid);
             ++data_->next_rid;
             engine_->undo.push_back(
-                UndoRecord{UndoKind::ERASE_ROW, data_, rid, {}});
+                UndoRecord{.kind = UndoKind::ERASE_ROW, .table = data_, .rid = rid});
             const auto [position, inserted] =
                 data_->rows.emplace(rid, std::move(rows[i]));
             (void)position;

@@ -171,6 +171,33 @@ void Engine::rollback_pending() {
                     ++record.table->generation;
                     break;
                 }
+                case UndoKind::ERASE_INDEX_ENTRY:
+                    if (!record.index->tree.erase(record.key, record.rid)) {
+                        fail("INTERNAL_ERROR",
+                             "rollback could not erase an index entry");
+                    }
+                    break;
+                case UndoKind::RESTORE_INDEX_ENTRY:
+                    if (!record.index->tree.insert(record.key, record.rid)) {
+                        fail("INTERNAL_ERROR",
+                             "rollback could not restore an index entry");
+                    }
+                    break;
+                case UndoKind::CREATE_INDEX:
+                    indexes.erase(record.index->index_id);
+                    ++record.index->generation;
+                    break;
+                case UndoKind::DROP_INDEX: {
+                    const auto [inserted_position, inserted] = indexes.emplace(
+                        record.index->index_id, record.index);
+                    (void)inserted_position;
+                    if (!inserted) {
+                        fail("INTERNAL_ERROR",
+                             "rollback found a duplicate index id");
+                    }
+                    ++record.index->generation;
+                    break;
+                }
             }
         }
         undo.clear();
@@ -223,6 +250,7 @@ void Engine::shutdown_noexcept() noexcept {
     rid_highwater_dirty_ = false;
     undo.clear();
     tables.clear();
+    indexes.clear();
     if (lock) {
         lock->release();
     }
@@ -248,7 +276,8 @@ std::shared_ptr<TableStore> Engine::create_table(
     // Allocate the returned handle before changing the transaction state.
     auto handle = std::make_shared<TableStore>(shared_from_this(), table);
     const std::size_t undo_size = undo.size();
-    undo.push_back(UndoRecord{UndoKind::CREATE_TABLE, table, 0, {}});
+    undo.push_back(
+        UndoRecord{.kind = UndoKind::CREATE_TABLE, .table = table});
     try {
         const auto [position, inserted] = tables.emplace(table_id, table);
         (void)position;
@@ -293,7 +322,7 @@ void Engine::drop_table(std::int64_t table_id) {
         fail("NOT_FOUND", "table does not exist");
     }
     auto table = position->second;
-    undo.push_back(UndoRecord{UndoKind::DROP_TABLE, table, 0, {}});
+    undo.push_back(UndoRecord{.kind = UndoKind::DROP_TABLE, .table = table});
     tables.erase(position);
     ++table->generation;
 }
