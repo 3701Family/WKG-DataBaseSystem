@@ -10,6 +10,7 @@ from db_service.common.errors import SqlError
 from db_service.sql import sql_errors
 from db_service.sql.lexer import Token, tokens_to_sql
 from db_service.sql.nodes import (
+    AlterTableStmt,
     Assignment,
     Between,
     BinaryOp,
@@ -18,17 +19,26 @@ from db_service.sql.nodes import (
     ColumnRef,
     ColumnSpec,
     ConstraintSpec,
+    CreateFunctionStmt,
     CreateIndexStmt,
+    CreateSchemaStmt,
+    CreateSequenceStmt,
     CreateTableStmt,
+    CreateTriggerStmt,
     CreateViewStmt,
     DefaultExpr,
     DeleteStmt,
+    DropFunctionStmt,
     DropIndexStmt,
+    DropSchemaStmt,
+    DropSequenceStmt,
     DropTableStmt,
+    DropTriggerStmt,
     DropViewStmt,
     ExistsExpr,
     ForeignKeyConstraint,
     FuncCall,
+    GrantStmt,
     InList,
     InSubquery,
     InsertStmt,
@@ -42,6 +52,11 @@ from db_service.sql.nodes import (
     PrimaryKeyConstraint,
     SelectItem,
     SelectStmt,
+    SetOpStmt,
+    RoleStmt,
+    SavepointStmt,
+    SequenceOptions,
+    SetStmt,
     SubqueryExpr,
     SubqueryRef,
     TableRef,
@@ -71,6 +86,7 @@ _STRICT_RESERVED = {
     "cross",
     "current_date",
     "current_timestamp",
+    "current_user",
     "default",
     "delete",
     "desc",
@@ -338,6 +354,23 @@ class Parser:
             stmt = self.parse_create()
         elif word == "drop":
             stmt = self.parse_drop()
+        elif word == "alter":
+            stmt = self.parse_alter()
+        elif word in ("grant", "revoke"):
+            stmt = self.parse_grant(word)
+        elif word == "savepoint":
+            self.advance()
+            name = self.parse_identifier()
+            self._finish()
+            stmt = SavepointStmt("savepoint", name)
+        elif word == "release":
+            self.advance()
+            self.match_kw("savepoint")
+            name = self.parse_identifier()
+            self._finish()
+            stmt = SavepointStmt("release", name)
+        elif word in ("set", "show", "reset"):
+            stmt = self.parse_set_command(word)
         elif word == "start":
             self.advance()
             self.expect_kw("transaction")
@@ -357,16 +390,22 @@ class Parser:
             stmt = TxStmt("commit")
         elif word == "rollback":
             self.advance()
-            if self.is_kw("to") or self.is_kw("prepared"):
-                raise _unsupported("ROLLBACK TO/SAVEPOINT is not supported in v1")
+            if self.match_kw("to"):
+                self.match_kw("savepoint")
+                name = self.parse_identifier()
+                self._finish()
+                stmt = SavepointStmt("rollback_to", name)
+                return stmt
+            if self.is_kw("prepared"):
+                raise _unsupported("ROLLBACK PREPARED is not supported")
             if not self.match_kw("work"):
                 self.match_kw("transaction")
             self._finish()
             stmt = TxStmt("rollback")
         elif word in ("savepoint", "release"):
-            raise _unsupported(f"{word.upper()} is not supported in v1")
+            raise _unsupported(f"{word.upper()} is not supported")
         elif word == "with":
-            raise _unsupported("common table expressions are not supported in v1")
+            stmt = self.parse_with_select()
         elif word in _UNSUPPORTED_LEADING:
             raise _unsupported(f"{word.upper()} is not supported in v1")
         else:
@@ -378,6 +417,32 @@ class Parser:
         return stmt
 
     # -- expressions ---------------------------------------------------
+    def parse_with_select(self):
+        self.expect_kw("with")
+        if self.match_kw("recursive"):
+            raise _unsupported("recursive CTEs are not supported")
+        ctes = []
+        while True:
+            name = self.parse_identifier()
+            column_names = None
+            if self.match_punct("("):
+                column_names = [self.parse_identifier()]
+                while self.match_punct(","):
+                    column_names.append(self.parse_identifier())
+                self.expect_punct(")")
+            self.expect_kw("as")
+            self.expect_punct("(")
+            query = self.parse_select()
+            self.expect_punct(")")
+            ctes.append((name, column_names, query))
+            if not self.match_punct(","):
+                break
+        main = self.parse_select()
+        if isinstance(main, SelectStmt):
+            main.ctes = ctes
+            return main
+        raise _unsupported("set operations after WITH are not supported")
+
     def parse_expr(self):
         return self._parse_or()
 
@@ -589,7 +654,7 @@ class Parser:
                     raise _unsupported("CASE expressions are not supported in v1")
                 if value in ("array", "row", "interval"):
                     raise _unsupported(f"{value.upper()} expressions are not supported in v1")
-                if value in ("current_date", "current_timestamp", "localtimestamp"):
+                if value in ("current_date", "current_timestamp", "localtimestamp", "current_user"):
                     self.advance()
                     if self.match_punct("("):
                         # PostgreSQL allows an optional precision for the timestamp forms.
@@ -766,13 +831,15 @@ class Parser:
             if self.match_kw("fetch"):
                 raise _unsupported("FETCH FIRST is not supported in v1")
             break
-        if self.is_kw("for"):
-            raise _unsupported("row locking clauses are not supported in v1")
-        if self.is_kw("union") or self.is_kw("intersect") or self.is_kw("except"):
-            raise _unsupported("set operations are not supported in v1")
+        for_update = False
+        if self.match_kw("for"):
+            if self.match_kw("update"):
+                for_update = True
+            else:
+                raise _unsupported("only FOR UPDATE row locking is supported")
         if self.is_kw("into"):
             raise _unsupported("SELECT INTO is not supported in v1")
-        return SelectStmt(
+        stmt = SelectStmt(
             items=items,
             from_items=from_items,
             where=where,
@@ -782,7 +849,15 @@ class Parser:
             limit=limit,
             offset=offset,
             distinct=distinct,
+            for_update=for_update,
         )
+        while self.is_kw("union") or self.is_kw("intersect") or self.is_kw("except"):
+            kind = self.current().value.lower()
+            self.advance()
+            all_rows = self.match_kw("all")
+            right = self.parse_select()
+            stmt = SetOpStmt(kind=kind, all=all_rows, left=stmt, right=right)
+        return stmt
 
     def parse_select_list(self) -> list[SelectItem]:
         items = [self.parse_select_item()]
@@ -843,11 +918,17 @@ class Parser:
                 self.match_kw("outer")
                 self.expect_kw("join")
                 kind = "left"
+            elif self.match_kw("right"):
+                self.match_kw("outer")
+                self.expect_kw("join")
+                kind = "right"
+            elif self.match_kw("full"):
+                self.match_kw("outer")
+                self.expect_kw("join")
+                kind = "full"
             elif self.match_kw("cross"):
                 self.expect_kw("join")
                 kind = "cross"
-            elif self.is_kw("right") or self.is_kw("full"):
-                raise _unsupported("RIGHT/FULL OUTER JOIN is not supported in v1")
             elif self.is_kw("natural"):
                 raise _unsupported("NATURAL JOIN is not supported in v1")
             else:
@@ -864,6 +945,19 @@ class Parser:
             left = JoinExpr(left, right, kind, on)
         return left
 
+    def parse_object_name(self) -> str:
+        name = self.parse_identifier()
+        if self.match_punct("."):
+            name = name + "." + self.parse_identifier()
+        return name
+
+    def _parse_any_word(self) -> str:
+        token = self.current()
+        if token is None or token.kind != "WORD":
+            raise _syntax("expected identifier", token)
+        self.pos += 1
+        return token.value if token.quoted else token.value.lower()
+
     def parse_from_primary(self):
         if self.match_punct("("):
             if not self.is_kw("select"):
@@ -872,9 +966,7 @@ class Parser:
             self.expect_punct(")")
             alias = self._parse_alias()
             return SubqueryRef(select, alias)
-        name = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified table names are not supported in v1")
+        name = self.parse_object_name()
         if self.is_punct("("):
             raise _unsupported("table functions are not supported in v1")
         alias = self._parse_alias()
@@ -884,9 +976,7 @@ class Parser:
     def parse_insert(self) -> InsertStmt:
         self.expect_kw("insert")
         self.expect_kw("into")
-        table = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified table names are not supported")
+        table = self.parse_object_name()
         alias = None
         if self.match_kw("as"):
             alias = self.parse_identifier()
@@ -939,9 +1029,7 @@ class Parser:
     def parse_update(self) -> UpdateStmt:
         self.expect_kw("update")
         self.match_kw("only")
-        table = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified table names are not supported")
+        table = self.parse_object_name()
         alias = self._parse_alias()
         self.expect_kw("set")
         assignments: list[Assignment] = []
@@ -971,9 +1059,7 @@ class Parser:
         self.expect_kw("delete")
         self.expect_kw("from")
         self.match_kw("only")
-        table = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified table names are not supported")
+        table = self.parse_object_name()
         alias = self._parse_alias()
         where = None
         if self.match_kw("where"):
@@ -997,6 +1083,18 @@ class Parser:
             return self.parse_create_table()
         if self.match_kw("view"):
             return self.parse_create_view()
+        if self.match_kw("schema"):
+            return self.parse_create_schema()
+        if self.match_kw("user"):
+            return self.parse_create_role(True)
+        if self.match_kw("role"):
+            return self.parse_create_role(False)
+        if self.match_kw("sequence"):
+            return self.parse_create_sequence()
+        if self.match_kw("function"):
+            return self.parse_create_function()
+        if self.match_kw("trigger"):
+            return self.parse_create_trigger()
         token = self.current()
         if token is not None and token.kind == "WORD":
             if token.value in ("temp", "temporary", "unlogged", "or", "global", "local"):
@@ -1011,9 +1109,7 @@ class Parser:
             self.expect_kw("not")
             self.expect_kw("exists")
             if_not_exists = True
-        name = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified table names are not supported")
+        name = self.parse_object_name()
         if self.match_kw("as"):
             raise _unsupported("CREATE TABLE AS is not supported in v1")
         self.expect_punct("(")
@@ -1047,10 +1143,32 @@ class Parser:
         name = self.parse_identifier()
         type_spec = self.parse_type_spec()
         spec = ColumnSpec(name=name, type_spec=type_spec)
-        while not self.is_punct(",") and not self.is_punct(")"):
+        while not self.at_end() and not self.is_punct(",") and not self.is_punct(")"):
             constraint_name: str | None = None
             if self.match_kw("constraint"):
                 constraint_name = self.parse_identifier()
+            if self.match_kw("generated"):
+                if self.match_kw("always"):
+                    spec.identity = "ALWAYS"
+                elif self.match_kw("by"):
+                    self.expect_kw("default")
+                    spec.identity = "BY DEFAULT"
+                else:
+                    raise _syntax("expected ALWAYS or BY DEFAULT after GENERATED", self.current())
+                self.expect_kw("as")
+                self.expect_kw("identity")
+                if self.match_punct("("):
+                    depth = 1
+                    while depth:
+                        tok = self.current()
+                        if tok is None:
+                            raise _syntax("unterminated identity options", tok)
+                        self.advance()
+                        if tok.kind == "PUNCT" and tok.value == "(":
+                            depth += 1
+                        elif tok.kind == "PUNCT" and tok.value == ")":
+                            depth -= 1
+                continue
             if self.match_kw("not"):
                 self.expect_kw("null")
                 spec.not_null = True
@@ -1099,7 +1217,7 @@ class Parser:
                     while self.match_punct(","):
                         ref_columns.append(self.parse_identifier())
                     self.expect_punct(")")
-                self._parse_reference_actions()
+                on_delete, on_update = self._parse_reference_actions()
                 spec.constraints.append(
                     ConstraintSpec(
                         kind="foreign_key",
@@ -1107,6 +1225,8 @@ class Parser:
                         columns=[name],
                         ref_table=ref_table,
                         ref_columns=ref_columns,
+                        on_delete=on_delete,
+                        on_update=on_update,
                     )
                 )
                 continue
@@ -1120,7 +1240,9 @@ class Parser:
             raise _syntax("invalid column constraint", token)
         return spec
 
-    def _parse_reference_actions(self) -> None:
+    def _parse_reference_actions(self) -> tuple[str, str]:
+        on_delete = "NO ACTION"
+        on_update = "NO ACTION"
         if self.match_kw("match"):
             if self.match_kw("simple"):
                 pass
@@ -1128,22 +1250,39 @@ class Parser:
                 raise _unsupported("only MATCH SIMPLE is supported for foreign keys")
         while True:
             if self.match_kw("on"):
-                if not (self.match_kw("delete") or self.match_kw("update")):
+                is_delete = self.match_kw("delete")
+                is_update = False if is_delete else self.match_kw("update")
+                if not (is_delete or is_update):
                     raise _syntax("expected DELETE or UPDATE after ON", self.current())
                 if self.match_kw("no"):
                     self.expect_kw("action")
+                    action = "NO ACTION"
                 elif self.match_kw("restrict"):
-                    pass
+                    action = "RESTRICT"
+                elif self.match_kw("cascade"):
+                    action = "CASCADE"
+                elif self.match_kw("set"):
+                    if self.match_kw("null"):
+                        action = "SET NULL"
+                    elif self.match_kw("default"):
+                        action = "SET DEFAULT"
+                    else:
+                        raise _syntax("expected NULL or DEFAULT after SET", self.current())
                 else:
                     raise _unsupported(
-                        "only NO ACTION / RESTRICT foreign-key actions are supported in v1"
+                        "unsupported foreign-key action"
                     )
+                if is_delete:
+                    on_delete = action
+                else:
+                    on_update = action
                 continue
             if self.is_kw("deferrable") or self.is_kw("not") and self.is_kw("deferrable", 1):
                 raise _unsupported("deferrable constraints are not supported in v1")
             if self.is_kw("initially"):
                 raise _unsupported("deferrable constraints are not supported in v1")
             break
+        return on_delete, on_update
 
     def _parse_table_constraint(self):
         name: str | None = None
@@ -1175,8 +1314,8 @@ class Parser:
             ref_columns = None
             if self.is_punct("("):
                 ref_columns = self._parse_name_list()
-            self._parse_reference_actions()
-            return ForeignKeyConstraint(name, columns, ref_table, ref_columns)
+            on_delete, on_update = self._parse_reference_actions()
+            return ForeignKeyConstraint(name, columns, ref_table, ref_columns, on_delete, on_update)
         raise _unsupported("unsupported table constraint")
 
     def _parse_name_list(self) -> list[str]:
@@ -1198,11 +1337,9 @@ class Parser:
             if_not_exists = True
         name: str | None = None
         if not self.is_kw("on"):
-            name = self.parse_identifier()
+            name = self.parse_object_name()
         self.expect_kw("on")
-        table = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified table names are not supported")
+        table = self.parse_object_name()
         if self.match_kw("using"):
             method = self.parse_identifier()
             if method != "btree":
@@ -1244,9 +1381,7 @@ class Parser:
             self.expect_kw("not")
             self.expect_kw("exists")
             if_not_exists = True
-        name = self.parse_identifier()
-        if self.match_punct("."):
-            raise _unsupported("schema-qualified view names are not supported")
+        name = self.parse_object_name()
         if self.is_punct("("):
             raise _unsupported("explicit view column lists are not supported in v1")
         self.expect_kw("as")
@@ -1262,6 +1397,456 @@ class Parser:
             if_not_exists=if_not_exists,
         )
 
+    # -- v2 DDL and session syntax ------------------------------------
+    def parse_create_schema(self) -> CreateSchemaStmt:
+        if_not_exists = False
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("not"); self.expect_kw("exists")
+            if_not_exists = True
+        name = self.parse_identifier()
+        owner = None
+        if self.match_kw("authorization"):
+            owner = self.parse_identifier()
+        return CreateSchemaStmt(name=name, if_not_exists=if_not_exists, owner=owner)
+
+    def parse_create_role(self, is_user: bool) -> RoleStmt:
+        if_exists = False
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("not"); self.expect_kw("exists")
+            if_exists = True
+        name = self.parse_identifier()
+        password = None
+        self.match_kw("with")
+        while not self.at_end():
+            if self.match_kw("password"):
+                tok = self.current()
+                if tok is None or tok.kind != "STRING":
+                    raise _syntax("PASSWORD requires a string literal", tok)
+                self.advance(); password = tok.value
+            elif self.match_kw("enable"):
+                pass
+            elif self.match_kw("disable"):
+                pass
+            else:
+                raise _syntax("unsupported role option", self.current())
+        if is_user and password is None:
+            raise _syntax("CREATE USER requires PASSWORD", self.current())
+        return RoleStmt(
+            kind="create_user" if is_user else "create_role",
+            name=name, password=password, if_exists=if_exists,
+        )
+
+    def parse_alter(self):
+        self.expect_kw("alter")
+        if self.match_kw("table"):
+            return self.parse_alter_table()
+        if self.match_kw("user"):
+            name = self.parse_identifier()
+            self.match_kw("with")
+            if self.match_kw("password"):
+                tok = self.current()
+                if tok is None or tok.kind != "STRING":
+                    raise _syntax("PASSWORD requires a string literal", tok)
+                self.advance()
+                return RoleStmt("alter_user", name, password=tok.value)
+            if self.match_kw("enable"):
+                return RoleStmt("alter_user", name, disabled=False)
+            if self.match_kw("disable"):
+                return RoleStmt("alter_user", name, disabled=True)
+            raise _syntax("expected PASSWORD, ENABLE or DISABLE", self.current())
+        raise _unsupported("only ALTER TABLE and ALTER USER are supported")
+
+    def parse_alter_table(self) -> AlterTableStmt:
+        self.match_kw("only")
+        table = self.parse_object_name()
+        if self.match_kw("add"):
+            if self.match_kw("column"):
+                pass
+            if_not_exists = False
+            if self.is_kw("if"):
+                self.advance(); self.expect_kw("not"); self.expect_kw("exists")
+                if_not_exists = True
+            if self.is_kw("constraint") or self.is_kw("primary") or self.is_kw("unique") or self.is_kw("check") or self.is_kw("foreign"):
+                constraint = self._parse_table_constraint()
+                return AlterTableStmt(table, "add_constraint", constraint=constraint)
+            spec = self._parse_column_spec()
+            return AlterTableStmt(table, "add_column", constraint=spec, if_exists=if_not_exists)
+        if self.match_kw("drop"):
+            if self.match_kw("constraint"):
+                if_exists = False
+                if self.is_kw("if"):
+                    self.advance(); self.expect_kw("exists"); if_exists = True
+                name = self.parse_identifier()
+                cascade = self.match_kw("cascade")
+                if not cascade:
+                    self.match_kw("restrict")
+                return AlterTableStmt(table, "drop_constraint", constraint_name=name, if_exists=if_exists, cascade=cascade)
+            self.match_kw("column")
+            if_exists = False
+            if self.is_kw("if"):
+                self.advance(); self.expect_kw("exists"); if_exists = True
+            name = self.parse_identifier()
+            cascade = self.match_kw("cascade")
+            if not cascade:
+                self.match_kw("restrict")
+            return AlterTableStmt(table, "drop_column", column=name, if_exists=if_exists, cascade=cascade)
+        if self.match_kw("rename"):
+            if self.match_kw("to"):
+                return AlterTableStmt(table, "rename_table", new_name=self.parse_identifier())
+            self.match_kw("column")
+            old = self.parse_identifier()
+            self.expect_kw("to")
+            return AlterTableStmt(table, "rename_column", column=old, new_name=self.parse_identifier())
+        if self.match_kw("alter"):
+            self.match_kw("column")
+            column = self.parse_identifier()
+            if self.match_kw("set"):
+                if self.match_kw("data"):
+                    self.expect_kw("type")
+                    return AlterTableStmt(table, "alter_type", column=column, type_spec=self.parse_type_spec())
+                if self.match_kw("default"):
+                    start = self.pos
+                    expr = self.parse_expr()
+                    return AlterTableStmt(
+                        table, "set_default", column=column,
+                        default_expr=expr,
+                        default_sql=tokens_to_sql(self.tokens[start:self.pos]),
+                    )
+                if self.match_kw("not"):
+                    self.expect_kw("null")
+                    return AlterTableStmt(table, "set_not_null", column=column)
+            if self.match_kw("type"):
+                return AlterTableStmt(table, "alter_type", column=column, type_spec=self.parse_type_spec())
+            if self.match_kw("drop"):
+                if self.match_kw("default"):
+                    return AlterTableStmt(table, "drop_default", column=column)
+                if self.match_kw("not"):
+                    self.expect_kw("null")
+                    return AlterTableStmt(table, "drop_not_null", column=column)
+            raise _syntax("expected SET/DROP/TYPE for ALTER COLUMN", self.current())
+        if self.match_kw("owner"):
+            self.expect_kw("to")
+            return AlterTableStmt(table, "owner", new_name=self.parse_identifier())
+        raise _unsupported("this ALTER TABLE action is not supported")
+
+    def parse_grant(self, action: str):
+        self.advance()
+        revoke_grant_option = False
+        if action == "revoke" and self.match_kw("grant"):
+            self.expect_kw("option"); self.expect_kw("for")
+            revoke_grant_option = True
+        raw_privileges: list[str] = []
+        column_privileges: list[tuple[str, list[str]]] = []
+        while True:
+            word = self._parse_any_word()
+            if self.match_punct("("):
+                cols = [self.parse_identifier()]
+                while self.match_punct(","):
+                    cols.append(self.parse_identifier())
+                self.expect_punct(")")
+                column_privileges.append((word.upper(), cols))
+            else:
+                raw_privileges.append(word)
+            if not self.match_punct(","):
+                break
+        object_type: str | None = None
+        objects: list[str] = []
+        if self.match_kw("on"):
+            if self.current() is not None and self.current().kind == "WORD" and self.current().value.lower() in {"table", "view", "sequence", "schema", "function", "key"}:
+                object_type = self._parse_any_word().lower()
+            else:
+                object_type = "table"
+            while True:
+                obj = self.parse_object_name()
+                if object_type == "function" and self.match_punct("("):
+                    depth = 1
+                    while depth:
+                        tok = self.current()
+                        if tok is None:
+                            raise _syntax("unterminated function signature", tok)
+                        self.advance()
+                        if tok.kind == "PUNCT" and tok.value == "(":
+                            depth += 1
+                        elif tok.kind == "PUNCT" and tok.value == ")":
+                            depth -= 1
+                objects.append(obj)
+                if not self.match_punct(","):
+                    break
+        if action == "grant":
+            self.expect_kw("to")
+        else:
+            self.expect_kw("from")
+        grantees = [self._parse_any_word()]
+        while self.match_punct(","):
+            grantees.append(self._parse_any_word())
+        grant_option = False
+        cascade = False
+        if action == "grant":
+            if self.match_kw("with"):
+                self.expect_kw("grant"); self.expect_kw("option")
+                grant_option = True
+        else:
+            if self.match_kw("cascade"):
+                cascade = True
+            else:
+                self.match_kw("restrict")
+        privileges = (
+            [item.upper() for item in raw_privileges]
+            if object_type is not None
+            else raw_privileges
+        )
+        return GrantStmt(
+            action=action, privileges=privileges, object_type=object_type,
+            objects=objects, grantees=grantees, grant_option=grant_option,
+            revoke_grant_option=revoke_grant_option, cascade=cascade,
+            column_privileges=column_privileges,
+        )
+
+    def parse_create_sequence(self) -> CreateSequenceStmt:
+        if_not_exists = False
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("not"); self.expect_kw("exists")
+            if_not_exists = True
+        name = self.parse_object_name()
+        options = SequenceOptions()
+        while not self.at_end():
+            if self.match_kw("increment"):
+                self.match_kw("by")
+                options.increment = self._parse_signed_int("INCREMENT")
+            elif self.match_kw("minvalue"):
+                options.min_value = self._parse_signed_int("MINVALUE")
+            elif self.match_kw("maxvalue"):
+                options.max_value = self._parse_signed_int("MAXVALUE")
+            elif self.match_kw("start"):
+                self.match_kw("with")
+                options.start = self._parse_signed_int("START")
+            elif self.match_kw("cycle"):
+                options.cycle = True
+            elif self.match_kw("no"):
+                if self.match_kw("cycle"):
+                    options.cycle = False
+                elif self.match_kw("minvalue"):
+                    options.min_value = None
+                elif self.match_kw("maxvalue"):
+                    options.max_value = None
+                else:
+                    raise _syntax("unsupported NO option", self.current())
+            else:
+                raise _syntax("unsupported sequence option", self.current())
+        return CreateSequenceStmt(name=name, options=options, if_not_exists=if_not_exists)
+
+    def _parse_signed_int(self, what: str) -> int:
+        sign = -1 if self.match_op("-") else 1
+        if sign == 1:
+            self.match_op("+")
+        tok = self.current()
+        if tok is None or tok.kind != "INT":
+            raise _syntax(f"{what} requires an integer", tok)
+        self.advance()
+        return sign * int(tok.value)
+
+    def parse_create_function(self) -> CreateFunctionStmt:
+        if self.match_kw("or"):
+            self.expect_kw("replace")
+        name = self.parse_object_name()
+        self.expect_punct("(")
+        args: list[tuple[str, TypeSpec, str | None]] = []
+        if not self.match_punct(")"):
+            while True:
+                arg_name = self.parse_identifier()
+                arg_type = self.parse_type_spec()
+                default_sql = None
+                if self.match_kw("default") or self.match_op("="):
+                    start = self.pos
+                    self.parse_expr()
+                    default_sql = tokens_to_sql(self.tokens[start:self.pos])
+                args.append((arg_name, arg_type, default_sql))
+                if self.match_punct(","):
+                    continue
+                self.expect_punct(")")
+                break
+        self.expect_kw("returns")
+        return_type = self.parse_type_spec()
+        language = "plpgsql"
+        body: str | None = None
+        volatility = "VOLATILE"
+        security = "INVOKER"
+        while not self.at_end():
+            if self.match_kw("language"):
+                language = self._parse_any_word().lower()
+            elif self.match_kw("immutable"):
+                volatility = "IMMUTABLE"
+            elif self.match_kw("stable"):
+                volatility = "STABLE"
+            elif self.match_kw("volatile"):
+                volatility = "VOLATILE"
+            elif self.match_kw("security"):
+                if self.match_kw("definer"):
+                    security = "DEFINER"
+                elif self.match_kw("invoker"):
+                    security = "INVOKER"
+                else:
+                    raise _syntax("expected DEFINER or INVOKER", self.current())
+            elif self.match_kw("as"):
+                tok = self.current()
+                if tok is None or tok.kind != "STRING":
+                    raise _syntax("function body requires a string literal", tok)
+                self.advance()
+                body = tok.value
+                while self.current() is not None and self.current().kind == "STRING":
+                    body += self.current().value
+                    self.advance()
+            else:
+                raise _syntax("unsupported function option", self.current())
+        if body is None:
+            raise _syntax("CREATE FUNCTION requires AS body", self.current())
+        return CreateFunctionStmt(
+            name=name, args=args, return_type=return_type, language=language,
+            body=body, volatility=volatility, security=security,
+        )
+
+    def parse_drop_function(self) -> DropFunctionStmt:
+        if_exists = False
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("exists"); if_exists = True
+        name = self.parse_object_name()
+        arg_types: list[TypeSpec] = []
+        if self.match_punct("("):
+            if not self.match_punct(")"):
+                while True:
+                    arg_types.append(self.parse_type_spec())
+                    if self.match_punct(","):
+                        continue
+                    self.expect_punct(")")
+                    break
+        cascade = self.match_kw("cascade")
+        if not cascade:
+            self.match_kw("restrict")
+        return DropFunctionStmt(name=name, arg_types=arg_types, if_exists=if_exists, cascade=cascade)
+
+    def parse_create_trigger(self) -> CreateTriggerStmt:
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("not"); self.expect_kw("exists")
+        name = self.parse_identifier()
+        tok = self.current()
+        if tok is None or tok.kind != "WORD" or tok.value.lower() not in ("before", "after"):
+            raise _syntax("expected BEFORE or AFTER", tok)
+        timing = self._parse_any_word().upper()
+        events: list[str] = []
+        while True:
+            event = self._parse_any_word().upper()
+            if event not in ("INSERT", "UPDATE", "DELETE"):
+                raise _syntax("invalid trigger event", self.current())
+            events.append(event)
+            if not self.match_kw("or"):
+                break
+        self.expect_kw("on")
+        table = self.parse_object_name()
+        orientation = "STATEMENT"
+        if self.match_kw("for"):
+            self.expect_kw("each")
+            orientation = self._parse_any_word().upper()
+            if orientation not in ("ROW", "STATEMENT"):
+                raise _syntax("expected ROW or STATEMENT", self.current())
+        if self.match_kw("execute"):
+            if not (self.match_kw("function") or self.match_kw("procedure")):
+                raise _syntax("expected FUNCTION after EXECUTE", self.current())
+        else:
+            raise _syntax("expected EXECUTE FUNCTION", self.current())
+        function_name = self.parse_object_name()
+        self.match_punct("("); self.match_punct(")")
+        return CreateTriggerStmt(
+            name=name, table=table, timing=timing, events=events,
+            orientation=orientation, function_name=function_name,
+        )
+
+    def parse_drop_trigger(self) -> DropTriggerStmt:
+        if_exists = False
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("exists"); if_exists = True
+        name = self.parse_identifier()
+        self.expect_kw("on")
+        table = self.parse_object_name()
+        cascade = self.match_kw("cascade")
+        if not cascade:
+            self.match_kw("restrict")
+        return DropTriggerStmt(name=name, table=table, if_exists=if_exists, cascade=cascade)
+
+    def _parse_drop_role(self, kind: str) -> RoleStmt:
+        if_exists = False
+        if self.is_kw("if"):
+            self.advance(); self.expect_kw("exists"); if_exists = True
+        name = self.parse_identifier()
+        cascade = self.match_kw("cascade")
+        if not cascade:
+            self.match_kw("restrict")
+        if self.match_punct(","):
+            raise _unsupported("dropping multiple users/roles at once is not supported")
+        return RoleStmt(kind=kind, name=name, if_exists=if_exists, cascade=cascade)
+
+    def parse_set_command(self, word: str) -> SetStmt:
+        self.advance()
+        if word == "show":
+            name = self._parse_any_word().lower()
+            self._finish()
+            return SetStmt(name=name, value=None, is_show=True)
+        if word == "reset":
+            name = self._parse_any_word().lower()
+            self._finish()
+            return SetStmt(name=name, value=None, is_reset=True)
+        local = self.match_kw("local")
+        if not local:
+            self.match_kw("session")
+        if self.match_kw("transaction"):
+            if self.match_kw("read"):
+                if self.match_kw("only"):
+                    return SetStmt(name="transaction_read_only", value=True, transaction=True, local=local)
+                if self.match_kw("write"):
+                    return SetStmt(name="transaction_read_only", value=False, transaction=True, local=local)
+            if self.match_kw("isolation"):
+                self.expect_kw("level")
+                parts = [self._parse_any_word().lower()]
+                while not self.at_end():
+                    parts.append(self._parse_any_word().lower())
+                return SetStmt(name="transaction_isolation", value=" ".join(parts), transaction=True, local=local)
+            raise _syntax("expected READ ONLY/WRITE or ISOLATION LEVEL", self.current())
+        if self.match_kw("role"):
+            if self.match_kw("none"):
+                role_value = None
+            else:
+                role_value = self._parse_any_word()
+            self._finish()
+            return SetStmt(name="role", value=role_value, local=local)
+        name = self._parse_any_word().lower()
+        if not self.match_op("=") and not self.match_kw("to"):
+            raise _syntax("expected TO or =", self.current())
+        if name == "search_path":
+            values = [self._parse_any_word()]
+            while self.match_punct(","):
+                values.append(self._parse_any_word())
+            self._finish()
+            return SetStmt(name=name, value=values, local=local)
+        tok = self.current()
+        if tok is None:
+            raise _syntax("missing SET value", tok)
+        if name == "statement_timeout":
+            if tok.kind == "INT":
+                self.advance(); value = int(tok.value)
+            elif tok.kind == "STRING" and tok.value.isdigit():
+                self.advance(); value = int(tok.value)
+            elif tok.kind == "WORD" and tok.value.lower() in ("default", "reset"):
+                self.advance(); value = 0
+            else:
+                raise _syntax("statement_timeout requires integer milliseconds", tok)
+        elif tok.kind in ("STRING", "WORD"):
+            self.advance(); value = tok.value
+        elif tok.kind == "INT":
+            self.advance(); value = int(tok.value)
+        else:
+            raise _syntax("unsupported SET value", tok)
+        self._finish()
+        return SetStmt(name=name, value=value, local=local)
+
     def parse_drop(self):
         self.expect_kw("drop")
         if self.match_kw("table"):
@@ -1272,6 +1857,18 @@ class Parser:
             return self._parse_drop_common(DropIndexStmt)
         if self.match_kw("view"):
             return self._parse_drop_common(DropViewStmt)
+        if self.match_kw("schema"):
+            return self._parse_drop_common(DropSchemaStmt)
+        if self.match_kw("user"):
+            return self._parse_drop_role("drop_user")
+        if self.match_kw("role"):
+            return self._parse_drop_role("drop_role")
+        if self.match_kw("sequence"):
+            return self._parse_drop_common(DropSequenceStmt)
+        if self.match_kw("function"):
+            return self.parse_drop_function()
+        if self.match_kw("trigger"):
+            return self.parse_drop_trigger()
         token = self.current()
         if token is not None and token.kind == "WORD":
             raise _unsupported(f"DROP {token.value.upper()} is not supported in v1")
@@ -1283,9 +1880,9 @@ class Parser:
             self.advance()
             self.expect_kw("exists")
             if_exists = True
-        names = [self.parse_identifier()]
+        names = [self.parse_object_name()]
         while self.match_punct(","):
-            names.append(self.parse_identifier())
+            names.append(self.parse_object_name())
         cascade = False
         if self.match_kw("cascade"):
             cascade = True

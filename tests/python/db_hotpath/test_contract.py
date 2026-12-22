@@ -17,14 +17,19 @@ def assert_error(code, callable_, *args, **kwargs):
 
 
 def test_public_api_matches_the_typed_contract():
-    assert db_hotpath.API_VERSION == 1
+    assert db_hotpath.API_VERSION == 2
     assert isinstance(db_hotpath.ENGINE_VERSION, str)
     assert db_hotpath.ENGINE_VERSION
+    assert isinstance(db_hotpath.CAPABILITIES, tuple)
+    assert all(isinstance(name, str) for name in db_hotpath.CAPABILITIES)
+    assert "crash_recovery" in db_hotpath.CAPABILITIES
+    assert "storage_encryption" in db_hotpath.CAPABILITIES
     assert issubclass(db_hotpath.HotpathError, Exception)
 
     module_members = {
         "API_VERSION",
         "ENGINE_VERSION",
+        "CAPABILITIES",
         "HotpathError",
         "SortField",
         "Engine",
@@ -75,7 +80,7 @@ def test_public_api_matches_the_typed_contract():
     }
     expected_properties = {
         "SortField": {"descending", "nulls_first"},
-        "Engine": {"is_closed", "in_transaction"},
+        "Engine": {"is_closed", "in_transaction", "recovery_status", "is_encrypted"},
         "TableStore": {"table_id", "column_types", "is_closed"},
         "BPlusTreeIndex": {"index_id", "key_types", "unique", "is_closed"},
     }

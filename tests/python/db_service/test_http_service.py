@@ -74,6 +74,9 @@ class Client:
 
 def start_service(db_dir, **overrides):
     options = dict(host="127.0.0.1", port=0, data_dir=os.path.join(db_dir, "data"))
+    options.setdefault("bootstrap_admin_username", "admin")
+    options.setdefault("bootstrap_admin_password", "admin")
+    options.setdefault("enable_v1_legacy", True)
     options.update(overrides)
     service = DatabaseService(Config(**options))
     service.start()
@@ -245,8 +248,8 @@ def test_limits_override_and_too_large_request(db_dir):
             "default_max_rows": 2,
         }
         sid = client.create_session()
-        status, _, body = client.execute(sid, "SELECT 1 UNION SELECT 2")  # unsupported SQL
-        assert status == 400 and body["error"]["code"] == "SQL_ERROR"
+        status, _, body = client.execute(sid, "SELECT 1 UNION SELECT 2")
+        assert status == 200 and sorted(body["rows"]) == [[1], [2]]
         status, _, body = client.execute(sid, "SELECT 1", max_rows=6)
         assert status == 400 and body["error"]["code"] == "INVALID_REQUEST"
         big = {"sql": "SELECT '" + "x" * 300 + "'"}

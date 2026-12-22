@@ -36,9 +36,12 @@ from db_service.sql.nodes import (
     TypedLiteral,
     UnaryOp,
 )
-from db_service.sql.parser import parse_select
+from db_service.sql.parser import parse_select, parse_expression
+from db_service.security.privileges import PrivilegeChecker, principal_for_role
+from db_service.sql.context import ExecutionContext
 from db_service.sql.type_system import (
     BOOL_TYPE,
+    BYTES_TYPE,
     DATE_TYPE,
     TIMESTAMP_NTZ_TYPE,
     TIMESTAMP_TYPE,
@@ -51,6 +54,35 @@ from db_service.sql.type_system import (
 )
 
 _AGGREGATE_NAMES = {"count", "sum", "avg", "min", "max"}
+
+
+def function_sql_type(type_name: str) -> SqlType:
+    name = type_name.strip().lower()
+    if name in ("bool", "boolean"):
+        return BOOL_TYPE
+    if name in ("int", "integer", "int4"):
+        return int_type(32)
+    if name in ("bigint", "int8"):
+        return int_type(64)
+    if name in ("smallint", "int2"):
+        return int_type(16)
+    if name.startswith(("numeric", "decimal")):
+        parts = name.replace("numeric", "").replace("decimal", "").strip("() ")
+        if "," in parts:
+            p, s = parts.split(",", 1)
+            return decimal_type(int(p), int(s))
+        return decimal_type()
+    if name in ("text", "varchar", "character varying") or name.startswith(("varchar(", "character varying(")):
+        return text_type()
+    if name == "date":
+        return DATE_TYPE
+    if name in ("timestamp with time zone", "timestamptz"):
+        return TIMESTAMP_TYPE
+    if name in ("timestamp without time zone", "timestamp", "timestamp_ntz"):
+        return TIMESTAMP_NTZ_TYPE
+    if name in ("bytea", "bytes"):
+        return BYTES_TYPE
+    raise SqlError(sql_errors.UNDEFINED_TYPE, f'type "{type_name}" does not exist')
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +183,28 @@ class BoundCurrentDate:
 
 
 @dataclass(frozen=True)
+class BoundCurrentUser:
+    type: SqlType = field(default_factory=text_type)
+
+
+@dataclass(frozen=True)
+class BoundUserFunction:
+    name: str
+    arg_nodes: tuple[Any, ...]
+    body: Any
+    type: SqlType
+    security: str = "INVOKER"
+    owner: str | None = None
+
+
+@dataclass(frozen=True)
+class BoundSpecialFunc:
+    name: str
+    args: tuple[Any, ...]
+    type: SqlType
+
+
+@dataclass(frozen=True)
 class BoundCurrentTimestamp:
     with_tz: bool
     type: SqlType = field(init=False)
@@ -203,6 +257,12 @@ class ScanSource:
 
 
 @dataclass
+class SystemSource:
+    name: str
+    alias: str | None = None
+
+
+@dataclass
 class DerivedSource:
     plan: "BoundSelect"
     alias: str | None
@@ -246,6 +306,7 @@ class BoundSelect:
     offset: Any | None = None
     grouped: bool = False
     output_columns: list[OutputColumn] = field(default_factory=list)
+    for_update: bool = False
     output_types: list[SqlType] = field(default_factory=list)
 
 
@@ -258,6 +319,8 @@ class ScopeColumn:
     name: str
     type: SqlType
     index: int
+    source_table: str | None = None
+    source_owner: str | None = None
 
 
 @dataclass
@@ -410,9 +473,47 @@ def contains_aggregate(expr: Any) -> bool:
 # Binder
 # ---------------------------------------------------------------------------
 class Binder:
-    def __init__(self, catalog: Catalog, params: list[Any] | None = None) -> None:
+    def __init__(
+        self,
+        catalog: Catalog,
+        params: list[Any] | None = None,
+        context: ExecutionContext | None = None,
+    ) -> None:
         self.catalog = catalog
         self.params = list(params or [])
+        self.context = context
+        self.privileges = PrivilegeChecker(catalog)
+        self.cte_scopes: list[dict[str, Any]] = []
+        self._binding_functions: set[str] = set()
+
+    def _search_path(self) -> tuple[str, ...]:
+        if self.context is None:
+            return ("public",)
+        return tuple(self.context.search_path)
+
+    def resolve_relation(self, name: str) -> str | None:
+        return self.catalog.resolve_relation(name, self._search_path())
+
+    def require_privilege(
+        self,
+        privilege: str,
+        object_type: str,
+        name: str,
+        owner: str | None = None,
+    ) -> None:
+        if self.context is None:
+            return
+        if not self.privileges.has_privilege(
+            self.context.principal,
+            privilege,
+            object_type,
+            name,
+            owner=owner,
+        ):
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                f'permission denied for {object_type} "{name}"',
+            )
 
     # -- select --------------------------------------------------------
     def bind_select(
@@ -422,8 +523,35 @@ class Binder:
         outer_scope: Scope | None = None,
         view_stack: tuple[str, ...] = (),
     ) -> BoundSelect:
+        ctes = getattr(stmt, "ctes", None)
+        if ctes:
+            self.cte_scopes.append({})
+            try:
+                for name, column_names, query in ctes:
+                    plan = self.bind_select(query, outer_scope=None, view_stack=view_stack)
+                    if column_names is not None:
+                        if len(column_names) != len(plan.output_columns):
+                            raise SqlError(
+                                sql_errors.SYNTAX_ERROR,
+                                f'CTE "{name}" column list has the wrong length',
+                            )
+                        plan.output_columns = [
+                            OutputColumn(column_names[i], out.type_code, out.type_name)
+                            for i, out in enumerate(plan.output_columns)
+                        ]
+                    self.cte_scopes[-1][name] = plan
+                builder = _SelectBuilder(self, outer_scope, view_stack)
+                return builder.build(stmt)
+            finally:
+                self.cte_scopes.pop()
         builder = _SelectBuilder(self, outer_scope, view_stack)
         return builder.build(stmt)
+
+    def cte_plan(self, name: str):
+        for scope in reversed(self.cte_scopes):
+            if name in scope:
+                return scope[name]
+        return None
 
     def expand_view(self, name: str, view_stack: tuple[str, ...]) -> BoundSelect:
         if name in view_stack:
@@ -434,13 +562,22 @@ class Binder:
         view = self.catalog.views.get(name)
         if view is None:
             raise SqlError(sql_errors.UNDEFINED_TABLE, f'view "{name}" does not exist')
+        previous_principal = self.context.principal if self.context is not None else None
+        if self.context is not None:
+            owner_principal = principal_for_role(self.catalog, view.owner)
+            if owner_principal is not None:
+                self.context.principal = owner_principal
         try:
-            parsed = parse_select(tokenize(view.definition_sql))
-        except SqlError:
-            raise
-        return self.bind_select(
-            parsed, outer_scope=None, view_stack=view_stack + (name,)
-        )
+            try:
+                parsed = parse_select(tokenize(view.definition_sql))
+            except SqlError:
+                raise
+            return self.bind_select(
+                parsed, outer_scope=None, view_stack=view_stack + (name,)
+            )
+        finally:
+            if self.context is not None:
+                self.context.principal = previous_principal
 
     # -- expressions ---------------------------------------------------
     def bind_expression(
@@ -518,6 +655,174 @@ class Binder:
             if name == "current_date":
                 self._require_no_args(ast)
                 return self._apply_expected(BoundCurrentDate(), expected)
+            if name == "current_user":
+                self._require_no_args(ast)
+                return self._apply_expected(BoundCurrentUser(), expected)
+            if name == "coalesce":
+                if ast.star or ast.distinct or not ast.args:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "coalesce requires at least one argument")
+                first = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=expected, allow_columns=allow_columns,
+                )
+                result_type = expected if expected is not None else first.type
+                args = [first]
+                for item in ast.args[1:]:
+                    args.append(self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=result_type, allow_columns=allow_columns,
+                    ))
+                return BoundSpecialFunc("coalesce", tuple(args), result_type)
+            if name == "nullif":
+                if ast.star or ast.distinct or len(ast.args) != 2:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "nullif requires two arguments")
+                first = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=expected, allow_columns=allow_columns,
+                )
+                target_type = expected if expected is not None else first.type
+                second = self._bind_expr(
+                    ast.args[1], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=target_type, allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc("nullif", (first, second), target_type)
+            if name in ("length", "char_length"):
+                if ast.star or ast.distinct or len(ast.args) != 1:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"function {name} takes one argument")
+                arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc("length", (arg,), int_type(64))
+            if name in ("lower", "upper", "trim", "ltrim", "rtrim"):
+                if ast.star or ast.distinct or len(ast.args) != 1:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"function {name} takes one argument")
+                arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc(name, (arg,), text_type())
+            if name == "concat":
+                args = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=text_type(), allow_columns=allow_columns,
+                    )
+                    for item in ast.args
+                )
+                return BoundSpecialFunc("concat", args, text_type())
+            if name == "replace":
+                if ast.star or ast.distinct or len(ast.args) != 3:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "replace takes three text arguments")
+                args = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=text_type(), allow_columns=allow_columns,
+                    )
+                    for item in ast.args
+                )
+                return BoundSpecialFunc("replace", args, text_type())
+            if name == "substring":
+                if ast.star or ast.distinct or len(ast.args) not in (2, 3):
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "substring takes two or three arguments")
+                first = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                rest = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=int_type(32), allow_columns=allow_columns,
+                    )
+                    for item in ast.args[1:]
+                )
+                return BoundSpecialFunc("substring", (first,) + rest, text_type())
+            if name in ("abs", "ceil", "ceiling", "floor", "round", "trunc", "mod", "power"):
+                if ast.star or ast.distinct or not ast.args:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"invalid arguments for {name}")
+                args = tuple(
+                    self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=None, allow_columns=allow_columns,
+                    )
+                    for item in ast.args
+                )
+                if any(arg.type.code not in ("INT", "DECIMAL") for arg in args):
+                    raise SqlError(sql_errors.DATATYPE_MISMATCH, f"numeric arguments required for {name}")
+                result_type = args[0].type if len(args) == 1 else decimal_type()
+                if name in ("ceil", "ceiling", "floor", "round", "trunc", "mod", "power"):
+                    result_type = args[0].type if name in ("ceil", "ceiling", "floor") else decimal_type()
+                return BoundSpecialFunc(name, args, result_type)
+            if name in ("nextval", "currval"):
+                if ast.star or len(ast.args) != 1 or ast.distinct:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_FUNCTION,
+                        f"function {name} takes one text argument",
+                    )
+                arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc(name, (arg,), int_type(64))
+            if name in ("encrypt", "decrypt"):
+                if ast.star or len(ast.args) != 2 or ast.distinct:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_FUNCTION,
+                        f"function {name} takes two arguments",
+                    )
+                key_arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                second_type = text_type() if name == "encrypt" else BYTES_TYPE
+                value_arg = self._bind_expr(
+                    ast.args[1], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=second_type, allow_columns=allow_columns,
+                )
+                result_type = BYTES_TYPE if name == "encrypt" else text_type()
+                return BoundSpecialFunc(name, (key_arg, value_arg), result_type)
+            candidates = []
+            if name in self.catalog.functions:
+                candidates.append(self.catalog.functions[name])
+            candidates.extend(
+                fn for fn in self.catalog.function_overloads if fn.name == name
+            )
+            if candidates:
+                if ast.star or ast.distinct:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "unsupported function call form")
+                if name in self._binding_functions:
+                    raise SqlError(sql_errors.INVALID_RECURSION, f'function "{name}" recursively calls itself')
+                last_error = None
+                for fn in candidates:
+                    try:
+                        return self._bind_user_function(
+                            fn, ast, scope, allow_aggregate=allow_aggregate,
+                            select_ctx=select_ctx, view_stack=view_stack,
+                            allow_columns=allow_columns,
+                        )
+                    except SqlError as exc:
+                        last_error = exc
+                        continue
+                if last_error is not None and last_error.sqlstate == sql_errors.INSUFFICIENT_PRIVILEGE:
+                    raise last_error
+                raise SqlError(
+                    sql_errors.UNDEFINED_FUNCTION,
+                    f'function "{name}" does not exist with matching argument types',
+                )
             if name in _AGGREGATE_NAMES:
                 return self._bind_aggregate(
                     ast,
@@ -541,6 +846,84 @@ class Binder:
             allow_columns=allow_columns,
         )
         return self._apply_expected(node, expected)
+
+    def _bind_user_function(
+        self, fn, ast: FuncCall, scope: Scope, *,
+        allow_aggregate: bool, select_ctx: Any, view_stack: tuple[str, ...],
+        allow_columns: bool,
+    ) -> BoundUserFunction:
+        name = fn.name
+        if fn.language.lower() != "sql" or fn.return_type.lower() == "trigger":
+            raise SqlError(
+                sql_errors.UNDEFINED_FUNCTION,
+                f"function {name} is not a callable SQL scalar function",
+            )
+        if self.context is not None and not self.privileges.has_privilege(
+            self.context.principal, "EXECUTE", "function", fn.name, owner=fn.owner
+        ):
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                f'permission denied for function "{fn.name}"',
+            )
+        if len(ast.args) > len(fn.args):
+            raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"too many arguments for function {name}")
+        arg_nodes = []
+        arg_columns = []
+        for index, (arg_name, arg_type_name, default_sql) in enumerate(fn.args):
+            arg_type = function_sql_type(arg_type_name)
+            arg_columns.append(ScopeColumn(None, arg_name, arg_type, index))
+            if index < len(ast.args):
+                arg_nodes.append(self._bind_expr(
+                    ast.args[index], scope, expected=arg_type,
+                    allow_aggregate=False, select_ctx=select_ctx,
+                    view_stack=view_stack, allow_columns=allow_columns,
+                ))
+            elif default_sql is not None:
+                arg_nodes.append(self._bind_expr(
+                    parse_expression(tokenize(default_sql)), Scope([]),
+                    expected=arg_type, allow_aggregate=False,
+                    select_ctx=None, view_stack=view_stack, allow_columns=False,
+                ))
+            else:
+                raise SqlError(
+                    sql_errors.UNDEFINED_FUNCTION,
+                    f'function {name} requires more arguments',
+                )
+        arg_scope = Scope(arg_columns)
+        return_type = function_sql_type(fn.return_type)
+        body_text = fn.body.strip()
+        if body_text.lower().startswith("select"):
+            parsed_body = parse_select(tokenize(body_text))
+            if (
+                len(parsed_body.items) != 1
+                or parsed_body.items[0].is_star
+                or parsed_body.from_items
+                or parsed_body.where is not None
+                or parsed_body.group_by
+                or parsed_body.having is not None
+                or parsed_body.order_by
+                or parsed_body.distinct
+            ):
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "SQL function body must be a single scalar SELECT expression",
+                )
+            body_ast = parsed_body.items[0].expr
+        else:
+            body_ast = parse_expression(tokenize(body_text))
+        self._binding_functions.add(name)
+        try:
+            body_node = self._bind_expr(
+                body_ast, arg_scope, expected=return_type,
+                allow_aggregate=False, select_ctx=None,
+                view_stack=view_stack, allow_columns=True,
+            )
+        finally:
+            self._binding_functions.remove(name)
+        return BoundUserFunction(
+            name, tuple(arg_nodes), body_node, return_type,
+            fn.security.upper(), fn.owner,
+        )
 
     def _require_no_args(self, ast: FuncCall) -> None:
         if ast.args or ast.star or ast.distinct:
@@ -632,6 +1015,33 @@ class Binder:
                     f'column "{ast.parts[-1]}" does not exist',
                 )
             depth, index, type_, name = scope.resolve(ast.parts)
+            if self.context is not None:
+                permission_scope = scope
+                for _ in range(depth):
+                    if permission_scope.parent is None:
+                        break
+                    permission_scope = permission_scope.parent
+                source = next(
+                    (
+                        column
+                        for column in permission_scope.columns
+                        if column.index == index and column.name == name
+                    ),
+                    None,
+                )
+                if source is not None and source.source_table is not None:
+                    if not self.privileges.has_column_privilege(
+                        self.context.principal,
+                        "SELECT",
+                        "table",
+                        source.source_table,
+                        source.name,
+                        owner=source.source_owner,
+                    ):
+                        raise SqlError(
+                            sql_errors.INSUFFICIENT_PRIVILEGE,
+                            f'permission denied for column "{source.name}"',
+                        )
             return BoundColumnRef(depth, index, name, type_)
         if isinstance(ast, UnaryOp):
             if ast.op == "NOT":
@@ -1367,6 +1777,7 @@ class _SelectBuilder:
             grouped=grouped,
             output_columns=output_columns,
             output_types=output_types,
+            for_update=getattr(stmt, "for_update", False),
         )
 
     def _bind_limit(self, ast):
@@ -1388,7 +1799,9 @@ class _SelectBuilder:
                 "SELECT * with no tables specified is not valid",
             )
         if qualifier is None:
-            return list(self.scope.columns)
+            entries = list(self.scope.columns)
+            self._check_star_privileges(entries)
+            return entries
         matches = [
             column for column in self.scope.columns if column.qualifier == qualifier
         ]
@@ -1397,33 +1810,83 @@ class _SelectBuilder:
                 sql_errors.UNDEFINED_TABLE,
                 f'missing FROM-clause entry for table "{qualifier}"',
             )
+        self._check_star_privileges(matches)
         return matches
+
+    def _check_star_privileges(self, columns: list[ScopeColumn]) -> None:
+        binder = self.binder
+        if binder.context is None:
+            return
+        for column in columns:
+            if column.source_table is None:
+                continue
+            if not binder.privileges.has_column_privilege(
+                binder.context.principal, "SELECT", "table",
+                column.source_table, column.name, owner=column.source_owner,
+            ):
+                raise SqlError(
+                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                    f'permission denied for column "{column.name}"',
+                )
 
     def _bind_from(self, item: Any, offset: int) -> tuple[Any, list[ScopeColumn]]:
         from db_service.sql.nodes import JoinExpr, SubqueryRef, TableRef
 
         if isinstance(item, TableRef):
-            kind = self.binder.catalog.relation_kind(item.name)
-            if kind is None:
+            if "." not in item.name:
+                plan = self.binder.cte_plan(item.name)
+                if plan is not None:
+                    alias = item.alias or item.name
+                    self._claim_alias(alias)
+                    columns = [
+                        ScopeColumn(alias, out.name, plan.output_types[i], offset + i)
+                        for i, out in enumerate(plan.output_columns)
+                    ]
+                    return DerivedSource(plan, alias), columns
+            if item.name.lower().startswith("information_schema."):
+                from db_service.sql.system_catalog import system_view_columns
+                view_columns = system_view_columns(item.name)
+                if view_columns is not None:
+                    alias = item.alias or item.name.split(".")[-1]
+                    self._claim_alias(alias)
+                    columns = [
+                        ScopeColumn(alias, col_name, col_type, offset + idx)
+                        for idx, (col_name, col_type) in enumerate(view_columns)
+                    ]
+                    return SystemSource(item.name, alias), columns
+            resolved = self.binder.resolve_relation(item.name)
+            kind = self.binder.catalog.relation_kind(resolved) if resolved is not None else None
+            if resolved is None or kind is None:
                 raise SqlError(
                     sql_errors.UNDEFINED_TABLE,
                     f'relation "{item.name}" does not exist',
                 )
-            alias = item.alias or item.name
+            alias = item.alias or resolved.split(".")[-1]
             self._claim_alias(alias)
             if kind == "table":
-                table = self.binder.catalog.tables[item.name]
+                table = self.binder.catalog.tables[resolved]
+                if self.binder.context is not None and not self.binder.privileges.has_any_column_privilege(
+                    self.binder.context.principal, "SELECT", "table", resolved, owner=table.owner
+                ):
+                    raise SqlError(
+                        sql_errors.INSUFFICIENT_PRIVILEGE,
+                        f'permission denied for table "{resolved}"',
+                    )
                 columns = [
                     ScopeColumn(
                         alias,
                         column.name,
                         sql_type_from_column(column),
                         offset + idx,
+                        resolved,
+                        table.owner,
                     )
                     for idx, column in enumerate(table.columns)
                 ]
                 return ScanSource(table, alias), columns
-            plan = self.binder.expand_view(item.name, self.view_stack)
+            view = self.binder.catalog.views[resolved]
+            self.binder.require_privilege("SELECT", "table", resolved, view.owner)
+            plan = self.binder.expand_view(resolved, self.view_stack)
             columns = [
                 ScopeColumn(alias, out.name, plan.output_types[i], offset + i)
                 for i, out in enumerate(plan.output_columns)

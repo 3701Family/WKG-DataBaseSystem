@@ -34,6 +34,15 @@ constexpr std::uint32_t kFormatVersion = 2;
 constexpr const char* kSnapshotName = "hotpath.snapshot";
 constexpr const char* kTemporarySnapshotName = "hotpath.snapshot.tmp";
 constexpr const char* kLockName = "hotpath.lock";
+constexpr const char* kMarkerName = "hotpath.encryption";
+constexpr const char* kTemporaryMarkerName = "hotpath.encryption.tmp";
+constexpr std::array<std::uint8_t, 8> kMarkerMagic = {
+    'D', 'B', 'H', 'M', 'A', 'R', 'K', '1'};
+constexpr std::uint32_t kMarkerVersion = 1;
+constexpr std::size_t kMarkerSize = 64;
+constexpr std::array<std::uint8_t, 24> kMarkerPlaintext = {
+    'W', 'K', 'G', '-', 'H', 'O', 'T', 'P', 'A', 'T', 'H', '-',
+    'E', 'N', 'C', 'R', 'Y', 'P', 'T', 'E', 'D', '-', 'V', '2'};
 constexpr std::uint64_t kMaxRidPlusOne =
     static_cast<std::uint64_t>(INT64_MAX) + 1;
 
@@ -539,18 +548,8 @@ void DirectoryLock::release() noexcept {
 #endif
 }
 
-void load_snapshot(Engine& engine) {
-    const std::filesystem::path path = engine.directory / kSnapshotName;
-    std::error_code error;
-    const bool exists = std::filesystem::exists(path, error);
-    if (error) {
-        fail("IO_ERROR", "cannot inspect data directory: " + error.message());
-    }
-    if (!exists) {
-        return;
-    }
-
-    const std::vector<std::uint8_t> bytes = read_snapshot_file(path);
+void deserialize_state(const std::vector<std::uint8_t>& bytes,
+                       Engine& engine) {
     constexpr std::size_t kPrefixSize = kMagic.size() + sizeof(std::uint32_t);
     if (bytes.size() < kPrefixSize + sizeof(std::uint64_t) ||
         !std::equal(kMagic.begin(), kMagic.end(), bytes.begin())) {
@@ -708,7 +707,21 @@ void load_snapshot(Engine& engine) {
     engine.rid_highwater_dirty_ = false;
 }
 
-void write_snapshot(const Engine& engine) {
+void load_snapshot(Engine& engine) {
+    const std::filesystem::path path = engine.directory / kSnapshotName;
+    std::error_code error;
+    const bool exists = std::filesystem::exists(path, error);
+    if (error) {
+        fail("IO_ERROR", "cannot inspect data directory: " + error.message());
+    }
+    if (!exists) {
+        return;
+    }
+    const std::vector<std::uint8_t> bytes = read_snapshot_file(path);
+    deserialize_state(bytes, engine);
+}
+
+std::vector<std::uint8_t> serialize_state(const Engine& engine) {
     Writer writer;
     writer.raw(kMagic.data(), kMagic.size());
     writer.u32(kFormatVersion);
@@ -760,18 +773,86 @@ void write_snapshot(const Engine& engine) {
     const std::uint64_t checksum =
         fnv1a(writer.bytes().data(), writer.bytes().size());
     writer.u64(checksum);
+    return writer.bytes();
+}
 
-    const std::filesystem::path temporary =
-        engine.directory / kTemporarySnapshotName;
-    const std::filesystem::path final_path =
-        engine.directory / kSnapshotName;
+bool encryption_marker_exists(const std::filesystem::path& directory) {
+    std::error_code error;
+    const bool exists =
+        std::filesystem::exists(directory / kMarkerName, error);
+    if (error) {
+        fail("IO_ERROR", "cannot inspect encrypted storage marker");
+    }
+    return exists;
+}
+
+void create_encryption_marker(const std::filesystem::path& directory,
+                              const SecretKey& key) {
+    std::vector<std::uint8_t> aad(kMarkerMagic.begin(), kMarkerMagic.end());
+    for (int shift = 0; shift < 32; shift += 8) {
+        aad.push_back(static_cast<std::uint8_t>(kMarkerVersion >> shift));
+    }
+    std::array<std::uint8_t, kAeadNonceBytes> nonce{};
+    std::array<std::uint8_t, kAeadTagBytes> tag{};
+    std::vector<std::uint8_t> ciphertext;
+    if (!aead_seal(key, aad, kMarkerPlaintext, nonce, ciphertext, tag) ||
+        ciphertext.size() != kMarkerPlaintext.size()) {
+        fail("INTERNAL_ERROR", "cannot initialize encrypted storage");
+    }
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(kMarkerSize);
+    bytes.insert(bytes.end(), kMarkerMagic.begin(), kMarkerMagic.end());
+    bytes.insert(bytes.end(), aad.begin() + kMarkerMagic.size(), aad.end());
+    bytes.insert(bytes.end(), nonce.begin(), nonce.end());
+    bytes.insert(bytes.end(), ciphertext.begin(), ciphertext.end());
+    bytes.insert(bytes.end(), tag.begin(), tag.end());
+
+    const std::filesystem::path temporary = directory / kTemporaryMarkerName;
+    const std::filesystem::path final_path = directory / kMarkerName;
     try {
-        write_snapshot_file(temporary, writer.bytes());
+        write_snapshot_file(temporary, bytes);
         atomic_replace_file(temporary, final_path);
     } catch (...) {
         remove_file_noexcept(temporary);
         throw;
     }
+}
+
+bool verify_encryption_marker(const std::filesystem::path& directory,
+                              const SecretKey& key) {
+    const std::filesystem::path path = directory / kMarkerName;
+    const std::vector<std::uint8_t> bytes = read_snapshot_file(path);
+    if (bytes.size() != kMarkerSize ||
+        !std::equal(kMarkerMagic.begin(), kMarkerMagic.end(), bytes.begin())) {
+        return false;
+    }
+    std::uint32_t version = 0;
+    for (std::size_t i = 0; i < sizeof(version); ++i) {
+        version |= static_cast<std::uint32_t>(bytes[8 + i]) << (i * 8);
+    }
+    if (version != kMarkerVersion) {
+        return false;
+    }
+    const std::span<const std::uint8_t> aad(bytes.data(), 12);
+    const std::span<const std::uint8_t> nonce(bytes.data() + 12,
+                                              kAeadNonceBytes);
+    const std::span<const std::uint8_t> ciphertext(bytes.data() + 24,
+                                                   kMarkerPlaintext.size());
+    const std::span<const std::uint8_t> tag(
+        bytes.data() + 24 + kMarkerPlaintext.size(), kAeadTagBytes);
+    std::vector<std::uint8_t> plaintext;
+    if (!aead_open(key, aad, nonce, ciphertext, tag, plaintext)) {
+        return false;
+    }
+    if (plaintext.size() != kMarkerPlaintext.size()) {
+        return false;
+    }
+    std::uint8_t difference = 0;
+    for (std::size_t i = 0; i < kMarkerPlaintext.size(); ++i) {
+        difference |= static_cast<std::uint8_t>(
+            plaintext[i] ^ kMarkerPlaintext[i]);
+    }
+    return difference == 0;
 }
 
 }  // namespace db_hotpath

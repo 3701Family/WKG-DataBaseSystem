@@ -4,8 +4,9 @@
 服务与协议、会话、SQL 解析/绑定/计划/执行、数据字典、事务流程和结果编码都由
 Python 侧负责。
 
-`db_hotpath` 是本项目使用的 C++ 原生扩展（API v1），只承担性能敏感的底层
-存储与算法：带类型行存储、B+ 树复合键索引和原生多键排序。C++ 不解析 SQL，
+`db_hotpath` 是本项目使用的 C++ 原生扩展（当前实现 API v2，并保留 API v1
+基线），承担性能敏感的底层存储与算法：带类型行存储、B+ 树复合键索引、原生
+多键排序，以及 v2 的 WAL/fsync/崩溃恢复与可选存储透明加密。C++ 不解析 SQL，
 不管理表名、数据字典、会话或业务规则。
 
 相关文档：
@@ -13,6 +14,9 @@ Python 侧负责。
 - [Python—C++ 接口设计](docs/Python-Cpp_InterfaceDesign.md)
 - [db_hotpath 类型存根](docs/interface/db_hotpath.pyi)
 - [HTTP-JSON 通讯协议](docs/Communication-Protocol.md)
+- [HTTP-JSON 通讯协议 v2.0](docs/Communication-Protocol-v2.md)
+- [Python—C++ 接口设计 v2.0](docs/Python-Cpp_InterfaceDesign-v2.md)
+- [Python 端服务架构 v2.0（含 WAL/断电保护与恢复要求）](docs/Python-Service-Architecture-v2.md)
 
 ## 项目结构
 
@@ -59,6 +63,23 @@ python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg
 `--max-request-bytes`、`--max-rows`、`--default-max-rows` 配置，实际生效值以
 `GET /api/v1/health` 返回的 `limits` 为准。数据目录应放在仓库外的持久位置。
 
+## v2.0 服务
+
+当前 v2.0 使用 `db_hotpath` API v2；缺少 `crash_recovery` 的旧扩展不能作为 v2.0 服务启动。
+默认协议根路径为 `/api/v2`，`/api/v1` 仅在显式 `--enable-v1-legacy` 时兼容启用。
+首次初始化数据库必须提供初始管理员（不会生成默认口令）：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src\python;$(Resolve-Path ..\.build-hotpath\Release)"
+python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg `
+  --bootstrap-admin admin --bootstrap-admin-password 'change-this-password'
+```
+
+也可用环境变量 `WKGDB_BOOTSTRAP_ADMIN`、`WKGDB_BOOTSTRAP_ADMIN_PASSWORD`。
+`GET /api/v2/health` 返回 `protocol_version=2`、`recovery_status`（`clean`/`recovered`）和按实现
+如实填写的 `capabilities`；当前已支持 `information_schema` 系统目录、列级权限、ALTER TABLE、
+SQL 函数/重载、行级/语句级触发器、外键动作和冷备恢复编排。
+
 ## Python 命令行客户端
 
 独立的 HTTP 客户端位于 `src/python/db_cli`，不直接访问数据库文件或 `db_hotpath`：
@@ -67,7 +88,12 @@ python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg
 $env:PYTHONPATH = "$PWD\src\python"
 python -m db_cli --host 127.0.0.1 --port 12224
 python -m db_cli --host 127.0.0.1 --port 12224 -c "SELECT 1;"
+python -m db_cli --host 127.0.0.1 --port 12224 --protocol v2 `
+  --username admin --password 'change-this-password'
 ```
+
+提供 `--username/--password` 时自动使用 `/api/v2` 认证会话；也可用
+`WKGDB_USERNAME`/`WKGDB_PASSWORD` 环境变量。`--legacy-v1` 仅供 v1.4 兼容模式。
 
 交互模式支持多行 SQL（按顶层 `;` 结束）、`\?`、`\conninfo`、`\q`，提示符会随
 `tx_state` 变为 `wkg=>`、`wkg=*>`、`wkg=!>`。标准输入被重定向时按管道模式逐条
@@ -91,14 +117,14 @@ build/
 
 ## 安全说明
 
-当前 v1 是明文实现，尚未提供任何加密能力：
+当前 v2 的安全能力：
 
-- HTTP/JSON 连接为明文，没有 TLS；
-- `hotpath.snapshot` 等本地存储文件不加密，数据字典也是 Engine 内的明文 JSON 行；
-- 没有用户名/口令、令牌或 GRANT/REVOKE 权限控制，`session_id` 只是随机会话标识。
-
-因此服务只应部署在本机或受保护的可信网络内；敏感环境需要自行使用系统级磁盘加密、
-HTTPS 反向代理和网络隔离。落盘加密与账号权限属于尚未实现的新增需求。
+- `/api/v2` 使用用户名/密码认证会话；口令以随机盐 scrypt 哈希保存；支持用户/角色、GRANT/REVOKE、
+  OWNER、列级及对象级权限、`SET ROLE`；
+- 可选 TLS（`--tls-cert-file`/`--tls-key-file`）；未启用时 HTTP 仍为明文，只应在回环或受信网络使用；
+- 可选列级加密 `encrypt/decrypt`（`--column-key NAME=BASE64`）与可选 Engine 透明存储加密
+  （`--storage-encryption-key BASE64`，AES-256-GCM 保护 WAL/落盘文件）；未配置相应密钥时能力如实为 false；
+- 账号密码、密钥不写入响应/日志。生产部署仍应配合 TLS、网络隔离、系统磁盘加密与受保护的密钥存储。
 
 ## C++ 热路径扩展（db_hotpath）
 
@@ -112,6 +138,16 @@ cmake -S . -B ../.build-hotpath -G "Visual Studio 18 2026" -A x64 `
   -DPython_EXECUTABLE="C:/Python314/python.exe"
 cmake --build ../.build-hotpath --config Release --parallel
 ```
+
+当前扩展的 `API_VERSION` 为 `2`，`CAPABILITIES` 包含 `"crash_recovery"` 与
+`"storage_encryption"`：
+
+- `crash_recovery`：提交前写入带校验的 WAL 并完成 fsync/`FlushFileBuffers`，启动时
+  自动恢复并报告 `recovery_status`（`clean`/`recovered`）；尾部不完整帧可丢弃，
+  校验损坏的 WAL 会拒绝打开。
+- `storage_encryption`：`Engine.open(..., encryption_key=<32 字节>)` 使用
+  AES-256-GCM 对 WAL 落盘数据做透明认证加密，并校验错误密钥、目录状态和密文篡改。
+- 当前版本未声明 `"checkpoint"` 能力，WAL 持续追加并由启动恢复扫描。
 
 当前 `db_hotpath` 的 Python 绑定契约测试位于 `tests/python/db_hotpath`，可这样运行：
 

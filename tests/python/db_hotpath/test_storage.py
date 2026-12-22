@@ -14,6 +14,22 @@ def assert_error(code, callable_, *args, **kwargs):
     return caught.value
 
 
+def hide_wal(directory):
+    """Move the WAL away and put a directory in its place to fail the append."""
+    wal = Path(directory) / "hotpath.wal"
+    backup = Path(directory) / "hotpath.wal.backup"
+    wal.rename(backup)
+    blocker = Path(directory) / "hotpath.wal"
+    blocker.mkdir()
+    return backup, blocker
+
+
+def restore_wal(backup, blocker):
+    if blocker.exists():
+        blocker.rmdir()
+    backup.rename(Path(backup).parent / "hotpath.wal")
+
+
 def open_engine(directory):
     return Engine.open(directory)
 
@@ -361,8 +377,7 @@ def test_commit_failure_terminal_closes_engine_and_releases_lock(db_dir):
     table.insert((1,))
     engine.commit()
 
-    blocker = Path(db_dir) / "hotpath.snapshot.tmp"
-    blocker.mkdir()
+    backup, blocker = hide_wal(db_dir)
     engine.begin()
     table.insert((2,))
     error = assert_error("IO_ERROR", engine.commit)
@@ -376,9 +391,8 @@ def test_commit_failure_terminal_closes_engine_and_releases_lock(db_dir):
     engine.close()  # idempotent after terminal close
     assert engine.is_closed is True
 
-    # The failed commit did not replace the previously committed snapshot.
-    if blocker.exists():
-        blocker.rmdir()
+    # The failed append did not destroy the previously committed WAL frame.
+    restore_wal(backup, blocker)
     reopened = Engine.open(db_dir)
     assert reopened.list_table_ids() == (1,)
     reopened.begin()
@@ -416,11 +430,10 @@ def test_rollback_and_close_write_failures_are_terminal(db_dir):
     table.insert((1,))
     engine.commit()
 
-    # Rollback writes the committed snapshot again when a transaction has
+    # Rollback writes the committed RID state again when a transaction has
     # advanced a table's RID high-water mark.  If that write fails, rollback
     # must terminal-close the engine and release the directory lock.
-    blocker = Path(db_dir) / "hotpath.snapshot.tmp"
-    blocker.mkdir()
+    backup, blocker = hide_wal(db_dir)
     engine.begin()
     table.insert((2,))
     error = assert_error("IO_ERROR", engine.rollback)
@@ -430,14 +443,13 @@ def test_rollback_and_close_write_failures_are_terminal(db_dir):
     assert table.is_closed is True
     assert_error("CLOSED", engine.rollback)
     engine.close()
-    if blocker.exists():
-        blocker.rmdir()
+    restore_wal(backup, blocker)
 
     second = Engine.open(db_dir)
     second.begin()
     second_table = second.open_table(1, ["INT"])
     assert second_table.scan() == ((1, (1,)),)
-    blocker.mkdir()
+    backup, blocker = hide_wal(db_dir)
     second_table.insert((3,))
     error = assert_error("IO_ERROR", second.close)
     assert "rollback failed" in error.message
@@ -445,8 +457,7 @@ def test_rollback_and_close_write_failures_are_terminal(db_dir):
     assert second.in_transaction is False
     assert second_table.is_closed is True
     second.close()
-    if blocker.exists():
-        blocker.rmdir()
+    restore_wal(backup, blocker)
 
     third = Engine.open(db_dir)
     third.begin()

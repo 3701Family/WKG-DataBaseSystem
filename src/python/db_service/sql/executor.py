@@ -8,6 +8,7 @@ catalog only after physical DDL has succeeded inside the current transaction.
 from __future__ import annotations
 
 import re
+import copy
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -24,14 +25,21 @@ from db_service.catalog.models import (
     CheckDef,
     ColumnDef,
     ForeignKeyDef,
+    FunctionDef,
+    GrantDef,
     IndexDef,
+    RoleDef,
+    SchemaDef,
+    SequenceDef,
     TableDef,
+    TriggerDef,
     UniqueDef,
     ViewDef,
 )
 from db_service.common.errors import SqlError
 from db_service.result.encoder import ExecutionResult, OutputColumn
 from db_service.sql import sql_errors
+from db_service.sql.context import ExecutionContext
 from db_service.sql.binder import (
     AggregateSpec,
     Binder,
@@ -43,6 +51,9 @@ from db_service.sql.binder import (
     BoundConst,
     BoundCurrentDate,
     BoundCurrentTimestamp,
+    BoundCurrentUser,
+    BoundUserFunction,
+    BoundSpecialFunc,
     BoundExists,
     BoundInList,
     BoundInSubquery,
@@ -57,9 +68,11 @@ from db_service.sql.binder import (
     DerivedSource,
     JoinPlan,
     ScanSource,
+    SystemSource,
     Scope,
     ScopeColumn,
     _derive_name,
+    function_sql_type,
 )
 from db_service.sql.coercion import (
     apply_type_constraints,
@@ -67,26 +80,41 @@ from db_service.sql.coercion import (
     format_timestamp_naive,
     format_timestamp_utc,
 )
-from db_service.sql.lexer import tokenize
-from db_service.sql.parser import parse_expression
+from db_service.sql.lexer import tokenize, split_statements
+from db_service.sql.parser import parse_expression, parse_statement, parse_select
 from db_service.sql.planner import IndexScanPlan, Planner
 from db_service.sql.nodes import (
+    AlterTableStmt,
     CheckConstraint,
+    CreateFunctionStmt,
     CreateIndexStmt,
+    CreateSchemaStmt,
+    CreateSequenceStmt,
     CreateTableStmt,
+    CreateTriggerStmt,
     CreateViewStmt,
     DefaultExpr,
     DeleteStmt,
+    DropFunctionStmt,
     DropIndexStmt,
+    DropSchemaStmt,
+    DropSequenceStmt,
     DropTableStmt,
+    DropTriggerStmt,
     DropViewStmt,
     ForeignKeyConstraint,
+    GrantStmt,
     InsertStmt,
     PrimaryKeyConstraint,
+    RoleStmt,
+    SavepointStmt,
     SelectStmt,
+    SetStmt,
+    SetOpStmt,
     UniqueConstraint,
     UpdateStmt,
 )
+from db_service.security.privileges import PrivilegeChecker
 from db_service.sql.type_system import (
     BOOL_TYPE,
     DATE_TYPE,
@@ -95,6 +123,7 @@ from db_service.sql.type_system import (
     SqlType,
     decimal_type,
     int_type,
+    int_bounds,
     resolve_type_spec,
     sql_type_from_column,
     text_type,
@@ -120,12 +149,29 @@ class SqlExecutor:
         self.gateway = gateway
         self.index_maintainer = IndexMaintainer(gateway)
         self.planner = Planner(catalog)
+        self.context: ExecutionContext | None = None
+        self._privileges = PrivilegeChecker(catalog)
 
     # -- entry point ---------------------------------------------------
     def execute(self, ast: Any, params: list[Any] | None = None) -> ExecutionResult:
         params = list(params or [])
+        if self.context is not None and self.context.read_only and isinstance(
+            ast,
+            (
+                InsertStmt, UpdateStmt, DeleteStmt, CreateTableStmt,
+                CreateIndexStmt, DropTableStmt, DropIndexStmt, CreateViewStmt,
+                DropViewStmt, AlterTableStmt, CreateSchemaStmt, DropSchemaStmt,
+                RoleStmt, GrantStmt, CreateSequenceStmt, DropSequenceStmt,
+                CreateFunctionStmt, DropFunctionStmt, CreateTriggerStmt,
+                DropTriggerStmt,
+            ),
+        ):
+            raise SqlError(
+                sql_errors.READ_ONLY_SQL_TRANSACTION,
+                "cannot execute write operation in a read-only transaction",
+            )
         if isinstance(ast, SelectStmt):
-            binder = Binder(self.catalog, params)
+            binder = Binder(self.catalog, params, self.context)
             bound = binder.bind_select(ast)
             self.planner.plan(bound)
             rows = self._execute_select(bound)
@@ -138,11 +184,16 @@ class SqlExecutor:
                 rows=rows,
                 affected_rows=None,
             )
+        if isinstance(ast, SetOpStmt):
+            return self._execute_setop(ast, params)
         if isinstance(ast, InsertStmt):
+            self._authorize_table(ast.table, "INSERT")
             return self._execute_insert(ast, params)
         if isinstance(ast, UpdateStmt):
+            self._authorize_table(ast.table, "UPDATE")
             return self._execute_update(ast, params)
         if isinstance(ast, DeleteStmt):
+            self._authorize_table(ast.table, "DELETE")
             return self._execute_delete(ast, params)
         if isinstance(ast, CreateTableStmt):
             return self._execute_create_table(ast)
@@ -156,15 +207,91 @@ class SqlExecutor:
             return self._execute_create_view(ast)
         if isinstance(ast, DropViewStmt):
             return self._execute_drop_view(ast)
+        if isinstance(ast, CreateSchemaStmt):
+            return self._execute_create_schema(ast)
+        if isinstance(ast, DropSchemaStmt):
+            return self._execute_drop_schema(ast)
+        if isinstance(ast, RoleStmt):
+            return self._execute_role(ast)
+        if isinstance(ast, GrantStmt):
+            return self._execute_grant(ast)
+        if isinstance(ast, CreateSequenceStmt):
+            return self._execute_create_sequence(ast)
+        if isinstance(ast, DropSequenceStmt):
+            return self._execute_drop_sequence(ast)
+        if isinstance(ast, AlterTableStmt):
+            return self._execute_alter_table(ast)
+        if isinstance(ast, CreateFunctionStmt):
+            return self._execute_create_function(ast)
+        if isinstance(ast, DropFunctionStmt):
+            return self._execute_drop_function(ast)
+        if isinstance(ast, CreateTriggerStmt):
+            return self._execute_create_trigger(ast)
+        if isinstance(ast, DropTriggerStmt):
+            return self._execute_drop_trigger(ast)
         raise SqlError(
             sql_errors.FEATURE_NOT_SUPPORTED,
             f"statement type {type(ast).__name__} is not supported",
+        )
+
+    def _execute_setop(self, stmt: Any, params: list[Any]) -> ExecutionResult:
+        def run(node):
+            if isinstance(node, SetOpStmt):
+                bound, rows = run(node.left)
+                right_bound, right_rows = run(node.right)
+                if len(bound.output_types) != len(right_bound.output_types):
+                    raise SqlError(
+                        sql_errors.SYNTAX_ERROR,
+                        "each set-operation query must have the same number of columns",
+                    )
+                for left_type, right_type in zip(bound.output_types, right_bound.output_types):
+                    if left_type.code != right_type.code:
+                        raise SqlError(
+                            sql_errors.DATATYPE_MISMATCH,
+                            "set-operation columns have incompatible types",
+                        )
+                if node.kind == "union":
+                    combined = list(rows) + list(right_rows)
+                elif node.kind == "intersect":
+                    right_set = set(right_rows)
+                    combined = [row for row in rows if row in right_set]
+                else:
+                    right_set = set(right_rows)
+                    combined = [row for row in rows if row not in right_set]
+                if not node.all:
+                    seen = set()
+                    unique = []
+                    for row in combined:
+                        if row not in seen:
+                            seen.add(row)
+                            unique.append(row)
+                    combined = unique
+                return bound, combined
+            binder = Binder(self.catalog, params, self.context)
+            bound = binder.bind_select(node)
+            self.planner.plan(bound)
+            return bound, self._execute_select(bound)
+
+        bound, rows = run(stmt)
+        return ExecutionResult(
+            kind="rows",
+            columns=[
+                OutputColumn(p.name, p.type.code, p.type.type_name)
+                for p in bound.projections
+            ],
+            rows=rows,
+            affected_rows=None,
         )
 
     # -- SELECT execution ----------------------------------------------
     def _execute_select(
         self, select: BoundSelect, outer_env: EvalEnv | None = None
     ) -> list[tuple]:
+        if getattr(select, "for_update", False) and self.context is not None and self.context.read_only:
+            raise SqlError(
+                sql_errors.READ_ONLY_SQL_TRANSACTION,
+                "cannot use FOR UPDATE in a read-only transaction",
+            )
         self.planner.plan(select)
         rows = self._eval_from(select.source, outer_env)
         if select.where is not None:
@@ -281,6 +408,9 @@ class SqlExecutor:
             return [()]
         if isinstance(source, ScanSource):
             return self._scan_source(source)
+        if isinstance(source, SystemSource):
+            from db_service.sql.system_catalog import system_view_rows
+            return list(system_view_rows(self.catalog, source.name))
         if isinstance(source, DerivedSource):
             return self._execute_select(source.plan, None)
         if isinstance(source, JoinPlan):
@@ -322,11 +452,50 @@ class SqlExecutor:
                     if not matched:
                         result.append(left + tuple([None] * right_width))
                 return result
+            if source.kind == "right":
+                left_width = self._plan_width(source.left)
+                result = []
+                for right in right_rows:
+                    matched = False
+                    for left in left_rows:
+                        combined = left + right
+                        if source.condition is None or self._eval(
+                            source.condition, EvalEnv(combined, outer_env)
+                        ) is True:
+                            result.append(combined)
+                            matched = True
+                    if not matched:
+                        result.append(tuple([None] * left_width) + right)
+                return result
+            if source.kind == "full":
+                left_width = self._plan_width(source.left)
+                right_width = self._plan_width(source.right)
+                result = []
+                matched_rights: set[int] = set()
+                for left in left_rows:
+                    matched = False
+                    for right_index, right in enumerate(right_rows):
+                        combined = left + right
+                        if source.condition is None or self._eval(
+                            source.condition, EvalEnv(combined, outer_env)
+                        ) is True:
+                            result.append(combined)
+                            matched = True
+                            matched_rights.add(right_index)
+                    if not matched:
+                        result.append(left + tuple([None] * right_width))
+                for right_index, right in enumerate(right_rows):
+                    if right_index not in matched_rights:
+                        result.append(tuple([None] * left_width) + right)
+                return result
         raise RuntimeError(f"unknown FROM plan {type(source).__name__}")
 
     def _plan_width(self, plan: Any) -> int:
         if isinstance(plan, ScanSource):
             return len(plan.table.columns)
+        if isinstance(plan, SystemSource):
+            from db_service.sql.system_catalog import system_view_columns
+            return len(system_view_columns(plan.name) or [])
         if isinstance(plan, DerivedSource):
             return len(plan.plan.output_columns)
         if isinstance(plan, JoinPlan):
@@ -481,11 +650,37 @@ class SqlExecutor:
             return cast_value(value, expr.inner.type, expr.target)
         if isinstance(expr, BoundCurrentDate):
             return datetime.now().astimezone().date()
+        if isinstance(expr, BoundCurrentUser):
+            return (
+                self.context.principal.name
+                if self.context is not None and self.context.principal is not None
+                else None
+            )
         if isinstance(expr, BoundCurrentTimestamp):
             now = datetime.now().astimezone()
             if expr.with_tz:
                 return now
             return now.replace(tzinfo=None)
+        if isinstance(expr, BoundSpecialFunc):
+            return self._eval_special_func(expr, env)
+        if isinstance(expr, BoundUserFunction):
+            values = tuple(self._eval(arg, env) for arg in expr.arg_nodes)
+            context = self.context
+            previous = context.principal if context is not None else None
+            if expr.security == "DEFINER" and context is not None:
+                from db_service.security.privileges import principal_for_role
+                definer = principal_for_role(self.catalog, expr.owner or "")
+                if definer is None:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_OBJECT,
+                        f'function owner "{expr.owner}" does not exist',
+                    )
+                context.principal = definer
+            try:
+                return self._eval(expr.body, EvalEnv(values, None))
+            finally:
+                if context is not None:
+                    context.principal = previous
         if isinstance(expr, BoundScalarSubquery):
             rows = self._execute_select(expr.select, env)
             if not rows:
@@ -500,6 +695,146 @@ class SqlExecutor:
             rows = self._execute_select(expr.select, env)
             return bool(rows)
         raise RuntimeError(f"cannot evaluate bound expression {type(expr).__name__}")
+
+    def _eval_special_func(self, expr: BoundSpecialFunc, env: EvalEnv) -> Any:
+        values = [self._eval(arg, env) for arg in expr.args]
+        name = expr.name
+        if name == "coalesce":
+            return next((value for value in values if value is not None), None)
+        if name == "nullif":
+            if len(values) != 2:
+                raise SqlError(sql_errors.UNDEFINED_FUNCTION, "nullif requires two arguments")
+            return None if values[0] == values[1] else values[0]
+        if any(value is None for value in values):
+            return None
+        if name == "length":
+            return len(str(values[0]))
+        if name == "lower":
+            return str(values[0]).lower()
+        if name == "upper":
+            return str(values[0]).upper()
+        if name == "trim":
+            return str(values[0]).strip()
+        if name == "ltrim":
+            return str(values[0]).lstrip()
+        if name == "rtrim":
+            return str(values[0]).rstrip()
+        if name == "concat":
+            return "".join(str(value) for value in values)
+        if name == "replace":
+            return str(values[0]).replace(str(values[1]), str(values[2]))
+        if name == "substring":
+            text = str(values[0])
+            start = max(int(values[1]) - 1, 0)
+            if len(values) == 2:
+                return text[start:]
+            length = max(int(values[2]), 0)
+            return text[start : start + length]
+        if name in ("abs", "ceil", "ceiling", "floor", "round", "trunc", "mod", "power"):
+            from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_DOWN, ROUND_HALF_UP
+            nums = [Decimal(str(v)) if not isinstance(v, Decimal) else v for v in values]
+            if name == "abs":
+                result = abs(nums[0])
+            elif name in ("ceil", "ceiling"):
+                result = nums[0].to_integral_value(rounding=ROUND_CEILING)
+            elif name == "floor":
+                result = nums[0].to_integral_value(rounding=ROUND_FLOOR)
+            elif name == "trunc":
+                result = nums[0].to_integral_value(rounding=ROUND_DOWN)
+            elif name == "round":
+                digits = int(nums[1]) if len(nums) > 1 else 0
+                quantum = Decimal(1).scaleb(-digits)
+                result = nums[0].quantize(quantum, rounding=ROUND_HALF_UP)
+            elif name == "mod":
+                result = nums[0] % nums[1]
+            else:
+                result = nums[0] ** nums[1]
+            if expr.type.code == "INT" or all(isinstance(v, int) for v in values):
+                return int(result)
+            return result
+        if name in ("nextval", "currval"):
+            raw_name = str(values[0])
+            search_path = (
+                self.context.search_path if self.context is not None else ("public",)
+            )
+            resolved = self.catalog.resolve_sequence(raw_name, search_path)
+            if resolved is None:
+                raise SqlError(
+                    sql_errors.UNDEFINED_OBJECT,
+                    f'sequence "{raw_name}" does not exist',
+                )
+            seq = self.catalog.sequences[resolved]
+            if name == "nextval" and self.context is not None and self.context.read_only:
+                raise SqlError(
+                    sql_errors.READ_ONLY_SQL_TRANSACTION,
+                    "cannot execute nextval in a read-only transaction",
+                )
+            self._check_privilege("USAGE", "sequence", resolved, seq.owner)
+            currvals = (
+                self.context.extra.setdefault("currvals", {})
+                if self.context is not None
+                else {}
+            )
+            if name == "currval":
+                if resolved not in currvals:
+                    raise SqlError(
+                        sql_errors.OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        f'currval of sequence "{resolved}" is not yet defined in this session',
+                    )
+                return int(currvals[resolved])
+            value = int(seq.next_value)
+            if seq.increment > 0 and value > seq.max_value:
+                if not seq.cycle:
+                    raise SqlError(
+                        sql_errors.SEQUENCE_LIMIT,
+                        f'nextval: reached maximum value of sequence "{resolved}"',
+                    )
+                value = seq.min_value
+            elif seq.increment < 0 and value < seq.min_value:
+                if not seq.cycle:
+                    raise SqlError(
+                        sql_errors.SEQUENCE_LIMIT,
+                        f'nextval: reached minimum value of sequence "{resolved}"',
+                    )
+                value = seq.max_value
+            seq.next_value = value + seq.increment
+            persist_catalog(self.gateway, self.catalog)
+            currvals[resolved] = value
+            return value
+        if name in ("encrypt", "decrypt"):
+            provider = self.context.column_keys if self.context is not None else None
+            if provider is None or not provider.enabled:
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "column encryption is not enabled",
+                )
+            key_name = str(values[0])
+            self._check_privilege("USAGE", "key", key_name)
+            if not provider.has_key(key_name):
+                raise SqlError(
+                    sql_errors.UNDEFINED_OBJECT,
+                    f'encryption key "{key_name}" does not exist',
+                )
+            try:
+                if name == "encrypt":
+                    return provider.encrypt(key_name, str(values[1]))
+                if not isinstance(values[1], (bytes, bytearray)):
+                    raise SqlError(
+                        sql_errors.DATATYPE_MISMATCH,
+                        "decrypt requires a BYTES ciphertext",
+                    )
+                return provider.decrypt(key_name, bytes(values[1]))
+            except SqlError:
+                raise
+            except (ValueError, TypeError):
+                raise SqlError(
+                    sql_errors.DATA_EXCEPTION,
+                    "ciphertext authentication failed or invalid ciphertext",
+                ) from None
+        raise SqlError(
+            sql_errors.UNDEFINED_FUNCTION,
+            f"function {name} is not supported",
+        )
 
     @staticmethod
     def _and3(left: bool | None, right: bool | None) -> bool | None:
@@ -769,8 +1104,56 @@ class SqlExecutor:
         return result
 
     # -- DML helpers ---------------------------------------------------
+    def _principal(self):
+        return self.context.principal if self.context is not None else None
+
+    def _check_privilege(
+        self, privilege: str, object_type: str, name: str, owner: str | None = None,
+        *, grant_option: bool = False,
+    ) -> None:
+        if self.context is None:
+            return
+        if not self._privileges.has_privilege(
+            self.context.principal, privilege, object_type, name,
+            owner=owner, grant_option=grant_option,
+        ):
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                f'permission denied for {object_type} "{name}"',
+            )
+
+    def _resolve_relation(self, name: str) -> str | None:
+        search_path = self.context.search_path if self.context is not None else ("public",)
+        return self.catalog.resolve_relation(name, search_path)
+
+    def _authorize_table(self, name: str, privilege: str) -> str:
+        resolved = self._resolve_relation(name)
+        if resolved is None:
+            raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{name}" does not exist')
+        kind = self.catalog.relation_kind(resolved)
+        if kind != "table":
+            if kind == "view":
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    f'view "{resolved}" is read-only',
+                )
+            raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{resolved}" is not a table')
+        table = self.catalog.tables[resolved]
+        if privilege == "UPDATE" and self.context is not None:
+            if not self._privileges.has_any_column_privilege(
+                self.context.principal, "UPDATE", "table", resolved, owner=table.owner
+            ):
+                raise SqlError(
+                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                    f'permission denied for table "{resolved}"',
+                )
+        else:
+            self._check_privilege(privilege, "table", resolved, table.owner)
+        return resolved
+
     def _target_table(self, name: str, alias: str | None) -> TableDef:
-        kind = self.catalog.relation_kind(name)
+        resolved = self._resolve_relation(name)
+        kind = self.catalog.relation_kind(resolved) if resolved is not None else None
         if kind is None:
             raise SqlError(
                 sql_errors.UNDEFINED_TABLE, f'relation "{name}" does not exist'
@@ -778,9 +1161,9 @@ class SqlExecutor:
         if kind == "view":
             raise SqlError(
                 sql_errors.FEATURE_NOT_SUPPORTED,
-                f'view "{name}" is read-only in v1',
+                f'view "{name}" is read-only',
             )
-        return self.catalog.tables[name]
+        return self.catalog.tables[resolved]
 
     @staticmethod
     def _target_scope(table: TableDef, alias: str) -> Scope:
@@ -950,6 +1333,78 @@ class SqlExecutor:
                 return True
         return False
 
+    def _referencing_rows(
+        self, child: TableDef, fk: ForeignKeyDef, key_values: tuple
+    ) -> list[tuple[int, tuple]]:
+        column_indices = [child.column_index(name) for name in fk.columns]
+        matches = []
+        for rid, row in self.gateway.table_scan(
+            child.table_id, child.column_types, after_rid=None, limit=None
+        ):
+            current = tuple(row[i] for i in column_indices)
+            if any(value is None for value in current):
+                continue
+            if current == key_values:
+                matches.append((rid, row))
+        return matches
+
+    def _apply_fk_update(
+        self, child: TableDef, fk: ForeignKeyDef, rows: list[tuple[int, tuple]],
+        action: str, parent_key: tuple | None, new_key: tuple | None = None,
+    ) -> None:
+        indexes = self.catalog.indexes_for_table(child.table_id)
+        for rid, old_row in rows:
+            new_values = list(old_row)
+            for position, column_name in enumerate(fk.columns):
+                index = child.column_index(column_name)
+                if action == "CASCADE" and new_key is not None:
+                    new_values[index] = new_key[position]
+                elif action == "SET NULL":
+                    new_values[index] = None
+                elif action == "SET DEFAULT":
+                    column = child.columns[index]
+                    if column.default_sql is None:
+                        new_values[index] = None
+                    else:
+                        binder = Binder(self.catalog, [], self.context)
+                        bound = binder.bind_expression(
+                            parse_expression(tokenize(column.default_sql)),
+                            scope=Scope([]),
+                            expected=sql_type_from_column(column),
+                            allow_aggregate=False,
+                            allow_columns=False,
+                        )
+                        new_values[index] = self._eval(bound, EvalEnv((), None))
+            new_row = normalize_and_check_row(child, tuple(new_values))
+            if not self.gateway.table_update(child.table_id, child.column_types, rid, new_row):
+                raise RuntimeError(f"row {rid} disappeared during foreign-key action")
+            self.index_maintainer.update_row(child, indexes, rid, old_row, new_row)
+
+    def _delete_referencing_rows(self, child: TableDef, rows: list[tuple[int, tuple]], depth: int = 0) -> None:
+        if depth > 16:
+            raise SqlError(sql_errors.PROGRAM_LIMIT_EXCEEDED, "foreign key cascade depth exceeded")
+        indexes = self.catalog.indexes_for_table(child.table_id)
+        for rid, old_row in rows:
+            for grandchild, fk in referencing_foreign_keys(self.catalog, child.name):
+                if grandchild.name == child.name:
+                    continue
+                indices = [child.column_index(name) for name in fk.ref_columns]
+                key = tuple(old_row[i] for i in indices)
+                if any(value is None for value in key):
+                    continue
+                found = self._referencing_rows(grandchild, fk, key)
+                if not found:
+                    continue
+                action = fk.on_delete.upper()
+                if action == "CASCADE":
+                    self._delete_referencing_rows(grandchild, found, depth + 1)
+                elif action in ("SET NULL", "SET DEFAULT"):
+                    self._apply_fk_update(grandchild, fk, found, action, key)
+                else:
+                    raise self._inbound_violation("delete", child, grandchild, fk)
+            self.index_maintainer.delete_row(child, indexes, rid, old_row)
+            self.gateway.table_delete(child.table_id, child.column_types, rid)
+
     def _validate_outgoing_fks(
         self, table: TableDef, rows: list[tuple]
     ) -> None:
@@ -979,7 +1434,7 @@ class SqlExecutor:
 
     # -- INSERT --------------------------------------------------------
     def _execute_insert(self, stmt: InsertStmt, params: list[Any]) -> ExecutionResult:
-        binder = Binder(self.catalog, params)
+        binder = Binder(self.catalog, params, self.context)
         table = self._target_table(stmt.table, stmt.alias)
         alias = stmt.alias or table.name
         if stmt.columns is not None:
@@ -1055,6 +1510,7 @@ class SqlExecutor:
         indexes = self.catalog.indexes_for_table(table.table_id)
 
         inserted: list[tuple[tuple, tuple]] = []
+        self._fire_statement_triggers(table, "BEFORE", "INSERT")
         for row_index in range(len(bound_rows)):
             full: list[Any] = []
             for column_index, column in enumerate(table.columns):
@@ -1075,14 +1531,21 @@ class SqlExecutor:
                 full.append(value)
             row_tuple = normalize_and_check_row(table, tuple(full))
             self._run_checks(table, checks, row_tuple)
+            row_tuple = self._fire_row_triggers(table, "BEFORE", "INSERT", None, row_tuple)
+            if row_tuple is None:
+                continue
+            row_tuple = normalize_and_check_row(table, row_tuple)
+            self._run_checks(table, checks, row_tuple)
             rid = self.gateway.table_insert(
                 table.table_id, table.column_types, row_tuple
             )
             self.index_maintainer.insert_row(table, indexes, rid, row_tuple)
             inserted.append((rid, row_tuple))
+            self._fire_row_triggers(table, "AFTER", "INSERT", None, row_tuple)
 
         if inserted:
             self._validate_outgoing_fks(table, [row for _, row in inserted])
+        self._fire_statement_triggers(table, "AFTER", "INSERT")
 
         if returning_projection is not None:
             rows_out = [
@@ -1101,7 +1564,7 @@ class SqlExecutor:
 
     # -- UPDATE --------------------------------------------------------
     def _execute_update(self, stmt: UpdateStmt, params: list[Any]) -> ExecutionResult:
-        binder = Binder(self.catalog, params)
+        binder = Binder(self.catalog, params, self.context)
         table = self._target_table(stmt.table, stmt.alias)
         alias = stmt.alias or table.name
         scope = self._target_scope(table, alias)
@@ -1123,6 +1586,18 @@ class SqlExecutor:
                 raise SqlError(
                     sql_errors.UNDEFINED_COLUMN,
                     f'column "{assignment.column}" of relation "{table.name}" does not exist',
+                )
+            if self.context is not None and not self._privileges.has_column_privilege(
+                self.context.principal,
+                "UPDATE",
+                "table",
+                table.name,
+                assignment.column,
+                owner=table.owner,
+            ):
+                raise SqlError(
+                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                    f'permission denied for column "{assignment.column}"',
                 )
             if assignment.column in seen_targets:
                 raise SqlError(
@@ -1148,6 +1623,7 @@ class SqlExecutor:
         )
         indexes = self.catalog.indexes_for_table(table.table_id)
         mutated: list[tuple[int, tuple, tuple]] = []
+        self._fire_statement_triggers(table, "BEFORE", "UPDATE")
         for rid, old_row in self.gateway.table_scan(
             table.table_id, table.column_types, after_rid=None, limit=None
         ):
@@ -1167,12 +1643,20 @@ class SqlExecutor:
                 new_values[column_index] = value
             new_row = normalize_and_check_row(table, tuple(new_values))
             self._run_checks(table, checks, new_row)
+            triggered = self._fire_row_triggers(
+                table, "BEFORE", "UPDATE", old_row, new_row
+            )
+            if triggered is None:
+                continue
+            new_row = normalize_and_check_row(table, triggered)
+            self._run_checks(table, checks, new_row)
             if not self.gateway.table_update(
                 table.table_id, table.column_types, rid, new_row
             ):
                 raise RuntimeError(f"row {rid} disappeared during UPDATE")
             self.index_maintainer.update_row(table, indexes, rid, old_row, new_row)
             mutated.append((rid, old_row, new_row))
+            self._fire_row_triggers(table, "AFTER", "UPDATE", old_row, new_row)
 
         if mutated:
             new_rows = [item[2] for item in mutated]
@@ -1186,10 +1670,19 @@ class SqlExecutor:
                         continue
                     if any(value is None for value in old_key):
                         continue
-                    if self._has_referencing_rows(child, fk, old_key):
-                        raise self._inbound_violation(
-                            "update", table, child, fk
-                        )
+                    if child.name == table.name:
+                        continue
+                    found = self._referencing_rows(child, fk, old_key)
+                    if not found:
+                        continue
+                    action = fk.on_update.upper()
+                    if action == "CASCADE":
+                        self._apply_fk_update(child, fk, found, action, old_key, new_key)
+                    elif action in ("SET NULL", "SET DEFAULT"):
+                        self._apply_fk_update(child, fk, found, action, old_key)
+                    else:
+                        raise self._inbound_violation("update", table, child, fk)
+        self._fire_statement_triggers(table, "AFTER", "UPDATE")
 
         if returning_projection is not None:
             rows_out = [
@@ -1208,7 +1701,7 @@ class SqlExecutor:
 
     # -- DELETE --------------------------------------------------------
     def _execute_delete(self, stmt: DeleteStmt, params: list[Any]) -> ExecutionResult:
-        binder = Binder(self.catalog, params)
+        binder = Binder(self.catalog, params, self.context)
         table = self._target_table(stmt.table, stmt.alias)
         alias = stmt.alias or table.name
         scope = self._target_scope(table, alias)
@@ -1227,17 +1720,39 @@ class SqlExecutor:
         )
         indexes = self.catalog.indexes_for_table(table.table_id)
         deleted: list[tuple] = []
+        self._fire_statement_triggers(table, "BEFORE", "DELETE")
         for rid, old_row in self.gateway.table_scan(
             table.table_id, table.column_types, after_rid=None, limit=None
         ):
             if where is not None and self._eval(where, EvalEnv(old_row)) is not True:
                 continue
+            triggered = self._fire_row_triggers(table, "BEFORE", "DELETE", old_row, None)
+            if triggered is None:
+                continue
+            for child, fk in referencing_foreign_keys(self.catalog, table.name):
+                if child.name == table.name:
+                    continue
+                parent_indices = [table.column_index(name) for name in fk.ref_columns]
+                key = tuple(old_row[i] for i in parent_indices)
+                if any(value is None for value in key):
+                    continue
+                found = self._referencing_rows(child, fk, key)
+                if not found:
+                    continue
+                action = fk.on_delete.upper()
+                if action == "CASCADE":
+                    self._delete_referencing_rows(child, found)
+                elif action in ("SET NULL", "SET DEFAULT"):
+                    self._apply_fk_update(child, fk, found, action, key)
+                else:
+                    raise self._inbound_violation("delete", table, child, fk)
             self.index_maintainer.delete_row(table, indexes, rid, old_row)
             if not self.gateway.table_delete(
                 table.table_id, table.column_types, rid
             ):
                 raise RuntimeError(f"row {rid} disappeared during DELETE")
             deleted.append(old_row)
+            self._fire_row_triggers(table, "AFTER", "DELETE", old_row, None)
 
         if deleted:
             for child, fk in referencing_foreign_keys(self.catalog, table.name):
@@ -1250,6 +1765,7 @@ class SqlExecutor:
                         raise self._inbound_violation(
                             "delete", table, child, fk
                         )
+        self._fire_statement_triggers(table, "AFTER", "DELETE")
 
         if returning_projection is not None:
             rows_out = [
@@ -1377,7 +1893,7 @@ class SqlExecutor:
         if inline_primary:
             primary_defs.append(inline_primary)
         unique_specs: list[tuple[str | None, list[str]]] = []
-        fk_specs: list[tuple[str | None, list[str], str, list[str] | None]] = []
+        fk_specs: list[tuple[str | None, list[str], str, list[str] | None, str, str]] = []
         check_specs: list[tuple[str | None, str | None]] = []
         for spec in stmt.columns:
             for constraint in spec.constraints:
@@ -1394,6 +1910,8 @@ class SqlExecutor:
                             [spec.name],
                             constraint.ref_table or "",
                             constraint.ref_columns,
+                            getattr(constraint, "on_delete", "NO ACTION"),
+                            getattr(constraint, "on_update", "NO ACTION"),
                         )
                     )
         for constraint in stmt.table_constraints:
@@ -1412,6 +1930,8 @@ class SqlExecutor:
                         None
                         if constraint.ref_columns is None
                         else list(constraint.ref_columns),
+                        constraint.on_delete,
+                        constraint.on_update,
                     )
                 )
         if len(primary_defs) > 1:
@@ -1435,19 +1955,49 @@ class SqlExecutor:
 
         table_id = new_catalog.allocate_table_id()
         columns: list[ColumnDef] = []
+        used_sequence_names = set(new_catalog.sequences) | set(new_catalog.tables) | set(new_catalog.views)
         for spec in stmt.columns:
-            sql_type = resolve_type_spec(spec.type_spec)
+            serial_bits = {"smallserial": 16, "serial": 32, "bigserial": 64}.get(
+                getattr(spec.type_spec, "name", "").lower()
+            )
+            implicit_not_null = False
+            default_sql = spec.default_sql
+            if serial_bits is not None:
+                sql_type = int_type(serial_bits)
+            else:
+                sql_type = resolve_type_spec(spec.type_spec)
+            if serial_bits is not None or spec.identity is not None:
+                if spec.identity is not None and sql_type.code != "INT":
+                    raise SqlError(
+                        sql_errors.DATATYPE_MISMATCH,
+                        "IDENTITY column must use an integer type",
+                    )
+                sequence_name = self._generate_relation_name(
+                    f"__seq_{stmt.name}_{spec.name}", used_sequence_names
+                )
+                used_sequence_names.add(sequence_name)
+                min_value, max_value = (
+                    int_bounds(sql_type.int_bits or 64)
+                    if sql_type.int_bits else (-(2**63), 2**63 - 1)
+                )
+                new_catalog.sequences[sequence_name] = SequenceDef(
+                    name=sequence_name, start_value=1, increment=1,
+                    min_value=min_value, max_value=max_value, cycle=False,
+                    next_value=1, owner=self._current_username(),
+                )
+                default_sql = "nextval('" + sequence_name.replace("'", "''") + "')"
+                implicit_not_null = True
             columns.append(
                 ColumnDef(
                     name=spec.name,
                     type_code=sql_type.code,
                     type_name=sql_type.type_name,
-                    nullable=not (spec.not_null or spec.name in pk_columns),
+                    nullable=not (spec.not_null or spec.name in pk_columns or implicit_not_null),
                     length=sql_type.length,
                     precision=sql_type.precision,
                     scale=sql_type.scale,
                     int_bits=sql_type.int_bits,
-                    default_sql=spec.default_sql,
+                    default_sql=default_sql,
                 )
             )
         draft = TableDef(
@@ -1509,7 +2059,7 @@ class SqlExecutor:
             )
 
         constraint_names: set[str] = set()
-        for explicit_name, cols, ref_table_name, ref_columns in fk_specs:
+        for explicit_name, cols, ref_table_name, ref_columns, on_delete, on_update in fk_specs:
             if not cols:
                 raise SqlError(
                     sql_errors.INVALID_TABLE_DEFINITION,
@@ -1578,6 +2128,8 @@ class SqlExecutor:
                     columns=list(cols),
                     ref_table=ref_table.name,
                     ref_columns=list(ref_columns),
+                    on_delete=on_delete,
+                    on_update=on_update,
                 )
             )
 
@@ -1766,7 +2318,7 @@ class SqlExecutor:
                 f'relation "{stmt.name}" already exists',
             )
         # Validate the definition now (also rejects parameter placeholders).
-        Binder(self.catalog, []).bind_select(stmt.select)
+        Binder(self.catalog, [], self.context).bind_select(stmt.select)
         new_catalog = self.catalog.clone()
         new_catalog.views[stmt.name] = ViewDef(
             name=stmt.name, definition_sql=stmt.definition_sql
@@ -1801,3 +2353,1486 @@ class SqlExecutor:
         persist_catalog(self.gateway, new_catalog)
         self.catalog.replace(new_catalog)
         return _command_result()
+
+    # -- v2 security/schema/sequence DDL -------------------------------
+    def _current_username(self) -> str:
+        if self.context is not None and self.context.principal is not None:
+            return self.context.principal.name
+        return "wkg_admin"
+
+    def _require_superuser(self) -> None:
+        if self.context is not None and not self.context.principal.superuser:
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                "permission denied: administrator role required",
+            )
+
+    def _execute_create_schema(self, stmt: CreateSchemaStmt) -> ExecutionResult:
+        self._require_superuser()
+        if stmt.name in self.catalog.schemas:
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(
+                sql_errors.DUPLICATE_OBJECT,
+                f'schema "{stmt.name}" already exists',
+            )
+        owner = stmt.owner or self._current_username()
+        if owner not in self.catalog.roles:
+            raise SqlError(
+                sql_errors.UNDEFINED_OBJECT,
+                f'role "{owner}" does not exist',
+            )
+        new_catalog = self.catalog.clone()
+        new_catalog.schemas[stmt.name] = SchemaDef(stmt.name, owner)
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_schema(self, stmt: DropSchemaStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        drop_tables: list[TableDef] = []
+        drop_indexes: list[IndexDef] = []
+        for name in stmt.names:
+            schema = new_catalog.schemas.get(name)
+            if schema is None:
+                if stmt.if_exists:
+                    continue
+                raise SqlError(
+                    sql_errors.UNDEFINED_OBJECT,
+                    f'schema "{name}" does not exist',
+                )
+            if name == "public":
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    'cannot drop schema "public"',
+                )
+            if self.context is not None and not self.context.principal.superuser and self.context.principal.name != schema.owner:
+                raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for schema "{name}"')
+            prefix = name + "."
+            tables = [item for key, item in new_catalog.tables.items() if key.startswith(prefix)]
+            views = [key for key in new_catalog.views if key.startswith(prefix)]
+            seqs = [key for key in new_catalog.sequences if key.startswith(prefix)]
+            funcs = [key for key in new_catalog.functions if key.startswith(prefix)]
+            triggers = [key for key, item in new_catalog.triggers.items() if item.table_name.startswith(prefix) or key.startswith(prefix)]
+            if (tables or views or seqs or funcs or triggers) and not stmt.cascade:
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    f'cannot drop schema "{name}" because objects depend on it',
+                )
+            for table in tables:
+                for index in new_catalog.indexes_for_table(table.table_id):
+                    new_catalog.indexes.pop(index.name, None)
+                    drop_indexes.append(index)
+                new_catalog.tables.pop(table.name, None)
+                drop_tables.append(table)
+            for key in views:
+                new_catalog.views.pop(key, None)
+            for key in seqs:
+                new_catalog.sequences.pop(key, None)
+            for key in funcs:
+                new_catalog.functions.pop(key, None)
+            for key in triggers:
+                new_catalog.triggers.pop(key, None)
+            new_catalog.grants = [g for g in new_catalog.grants if not (g.object_type == "schema" and g.object_name == name)]
+            del new_catalog.schemas[name]
+        persist_catalog(self.gateway, new_catalog)
+        for index in drop_indexes:
+            self.gateway.drop_index(index.index_id)
+        for table in drop_tables:
+            self.gateway.drop_table(table.table_id)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_role(self, stmt: RoleStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        name = stmt.name
+        if stmt.kind in ("create_user", "create_role"):
+            self._require_superuser()
+            if name in new_catalog.roles:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.DUPLICATE_OBJECT, f'role "{name}" already exists')
+            if stmt.kind == "create_user":
+                if not stmt.password:
+                    raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "CREATE USER requires PASSWORD")
+                from db_service.security.passwords import hash_password
+                new_catalog.roles[name] = RoleDef(
+                    name=name, can_login=True,
+                    password_hash=hash_password(stmt.password),
+                )
+            else:
+                new_catalog.roles[name] = RoleDef(name=name, can_login=False)
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if stmt.kind == "alter_user":
+            existing = new_catalog.roles.get(name)
+            if existing is None or not existing.can_login:
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'user "{name}" does not exist')
+            caller = self._current_username()
+            if self.context is not None and not self.context.principal.superuser and caller != name:
+                raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for user "{name}"')
+            if stmt.password is not None:
+                from db_service.security.passwords import hash_password
+                existing.password_hash = hash_password(stmt.password)
+            if stmt.disabled is not None:
+                if self.context is not None and not self.context.principal.superuser:
+                    raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, "permission denied")
+                existing.disabled = bool(stmt.disabled)
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if stmt.kind in ("drop_user", "drop_role"):
+            self._require_superuser()
+            existing = new_catalog.roles.get(name)
+            if existing is None:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{name}" does not exist')
+            if name in ("wkg_admin", "public"):
+                raise SqlError(sql_errors.DEPENDENT_OBJECTS_STILL_EXIST, f'cannot drop built-in role "{name}"')
+            if stmt.kind == "drop_user" and not existing.can_login:
+                raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{name}" is not a user')
+            if stmt.kind == "drop_role" and existing.can_login:
+                raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{name}" is a user, not a role')
+            owners = []
+            for table in new_catalog.tables.values():
+                if table.owner == name: owners.append(table)
+            for view in new_catalog.views.values():
+                if view.owner == name: owners.append(view)
+            for seq in new_catalog.sequences.values():
+                if seq.owner == name: owners.append(seq)
+            for obj in new_catalog.functions.values():
+                if obj.owner == name: owners.append(obj)
+            for obj in new_catalog.triggers.values():
+                if obj.owner == name: owners.append(obj)
+            for obj in new_catalog.schemas.values():
+                if obj.owner == name: owners.append(obj)
+            members = [r for r in new_catalog.roles.values() if name in r.memberships]
+            grants = [g for g in new_catalog.grants if g.grantee == name or g.grantor == name]
+            if (owners or members or grants) and not stmt.cascade:
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    f'cannot drop role "{name}" because objects or privileges depend on it',
+                )
+            replacement = self._current_username() if self._current_username() != name else "wkg_admin"
+            for obj in owners:
+                obj.owner = replacement
+            for role in new_catalog.roles.values():
+                role.memberships = [item for item in role.memberships if item != name]
+            new_catalog.grants = [g for g in new_catalog.grants if g.grantee != name]
+            del new_catalog.roles[name]
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"unsupported role operation {stmt.kind}")
+
+    def _execute_grant(self, stmt: GrantStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        action = stmt.action
+        for grantee in stmt.grantees:
+            if grantee not in new_catalog.roles:
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{grantee}" does not exist')
+        if stmt.object_type is None:
+            self._require_superuser()
+            for role_name in stmt.privileges:
+                if role_name not in new_catalog.roles:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{role_name}" does not exist')
+                for grantee in stmt.grantees:
+                    role = new_catalog.roles[grantee]
+                    if action == "grant":
+                        if role_name not in role.memberships:
+                            role.memberships.append(role_name)
+                    else:
+                        role.memberships = [item for item in role.memberships if item != role_name]
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        object_type = "table" if stmt.object_type == "view" else stmt.object_type
+        resolved_objects: list[tuple[str, str, str | None]] = []
+        for obj in stmt.objects:
+            owner: str | None = None
+            resolved = obj
+            if object_type == "table":
+                resolved = self.catalog.resolve_relation(obj, self.context.search_path if self.context else ("public",))
+                if resolved is None:
+                    raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{obj}" does not exist')
+                kind = self.catalog.relation_kind(resolved)
+                if kind == "table":
+                    owner = self.catalog.tables[resolved].owner
+                elif kind == "view":
+                    owner = self.catalog.views[resolved].owner
+                else:
+                    raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{obj}" does not exist')
+            elif object_type == "sequence":
+                resolved = self.catalog.resolve_sequence(obj, self.context.search_path if self.context else ("public",))
+                if resolved is None:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'sequence "{obj}" does not exist')
+                owner = self.catalog.sequences[resolved].owner
+            elif object_type == "schema":
+                if obj not in self.catalog.schemas:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'schema "{obj}" does not exist')
+                owner = self.catalog.schemas[obj].owner
+            elif object_type == "function":
+                candidates = []
+                if obj in self.catalog.functions:
+                    candidates.append(self.catalog.functions[obj])
+                candidates.extend(
+                    item for item in self.catalog.function_overloads if item.name == obj
+                )
+                if not candidates:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f'function "{obj}" does not exist')
+                owner = candidates[0].owner
+            elif object_type == "key":
+                provider = self.context.column_keys if self.context is not None else None
+                # A key grant may be configured before the key is loaded; no owner.
+                owner = None
+            else:
+                raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"GRANT on {object_type} is not supported")
+            resolved_objects.append((resolved, object_type, owner))
+        caller = self._current_username()
+        changed = False
+        if stmt.column_privileges:
+            if object_type != "table":
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "column privileges are only supported on tables",
+                )
+            for resolved, obj_type, owner in resolved_objects:
+                table = new_catalog.tables.get(resolved)
+                if table is None:
+                    raise SqlError(
+                        sql_errors.WRONG_OBJECT_TYPE,
+                        f'"{resolved}" is not a table',
+                    )
+                for privilege, cols in stmt.column_privileges:
+                    privilege = privilege.upper()
+                    if privilege not in ("SELECT", "UPDATE"):
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "column privileges support only SELECT and UPDATE",
+                        )
+                    for col in cols:
+                        if table.column(col) is None:
+                            raise SqlError(
+                                sql_errors.UNDEFINED_COLUMN,
+                                f'column "{col}" of relation "{resolved}" does not exist',
+                            )
+                    for grantee in stmt.grantees:
+                        if action == "grant":
+                            if self.context is not None and not self._privileges.has_privilege(
+                                self.context.principal, privilege, "table", resolved,
+                                owner=owner, grant_option=True,
+                            ):
+                                raise SqlError(
+                                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                                    "permission denied: cannot grant column privilege",
+                                )
+                            found = next(
+                                (
+                                    g for g in new_catalog.grants
+                                    if g.grantee == grantee
+                                    and g.privilege == privilege
+                                    and g.object_type == "table"
+                                    and g.object_name == resolved
+                                    and set(g.columns) == set(cols)
+                                ),
+                                None,
+                            )
+                            if found is None:
+                                new_catalog.grants.append(GrantDef(
+                                    grantee=grantee, privilege=privilege,
+                                    object_type="table", object_name=resolved,
+                                    grant_option=stmt.grant_option, grantor=caller,
+                                    columns=list(cols),
+                                ))
+                            elif stmt.grant_option:
+                                found.grant_option = True
+                            changed = True
+                        else:
+                            if self.context is not None and not self.context.principal.superuser and not (
+                                owner is not None and owner in self.context.principal.roles
+                            ):
+                                raise SqlError(
+                                    sql_errors.INSUFFICIENT_PRIVILEGE,
+                                    "permission denied: cannot revoke column privilege",
+                                )
+                            before = len(new_catalog.grants)
+                            if stmt.revoke_grant_option:
+                                for g in new_catalog.grants:
+                                    if (g.grantee == grantee and g.privilege == privilege
+                                        and g.object_name == resolved and set(g.columns) == set(cols)):
+                                        g.grant_option = False
+                            else:
+                                new_catalog.grants = [
+                                    g for g in new_catalog.grants
+                                    if not (g.grantee == grantee and g.privilege == privilege
+                                            and g.object_type == "table"
+                                            and g.object_name == resolved
+                                            and set(g.columns) == set(cols))
+                                ]
+                            if len(new_catalog.grants) != before or stmt.revoke_grant_option:
+                                changed = True
+        for resolved, obj_type, owner in resolved_objects:
+            for privilege in stmt.privileges:
+                for grantee in stmt.grantees:
+                    if action == "grant":
+                        if self.context is not None and not self._privileges.has_privilege(
+                            self.context.principal, privilege, obj_type, resolved,
+                            owner=owner, grant_option=True,
+                        ):
+                            raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, "permission denied: cannot grant privilege")
+                        found = None
+                        for grant in new_catalog.grants:
+                            if (grant.grantee == grantee and grant.privilege == privilege
+                                and grant.object_type == obj_type and grant.object_name == resolved
+                                and not grant.columns):
+                                found = grant; break
+                        if found is None:
+                            new_catalog.grants.append(GrantDef(
+                                grantee=grantee, privilege=privilege,
+                                object_type=obj_type, object_name=resolved,
+                                grant_option=stmt.grant_option, grantor=caller,
+                            ))
+                        elif stmt.grant_option:
+                            found.grant_option = True
+                        changed = True
+                    else:
+                        if self.context is not None and not (
+                            self.context.principal.superuser or (owner is not None and owner in self.context.principal.roles)
+                        ):
+                            raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, "permission denied: cannot revoke privilege")
+                        before = len(new_catalog.grants)
+                        if stmt.revoke_grant_option:
+                            for grant in new_catalog.grants:
+                                if (grant.grantee == grantee and grant.privilege == privilege
+                                    and grant.object_type == obj_type and grant.object_name == resolved
+                                    and not grant.columns):
+                                    grant.grant_option = False
+                        else:
+                            new_catalog.grants = [
+                                g for g in new_catalog.grants
+                                if not (g.grantee == grantee and g.privilege == privilege
+                                        and g.object_type == obj_type and g.object_name == resolved
+                                        and not g.columns)
+                            ]
+                        if len(new_catalog.grants) != before or stmt.revoke_grant_option:
+                            changed = True
+        if changed:
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_create_sequence(self, stmt: CreateSequenceStmt) -> ExecutionResult:
+        name = self.catalog.qualify_new(
+            stmt.name, self.context.search_path if self.context else ("public",)
+        )
+        schema = self.catalog.schema_of(name)
+        if schema not in self.catalog.schemas:
+            raise SqlError(sql_errors.UNDEFINED_OBJECT, f'schema "{schema}" does not exist')
+        if name in self.catalog.sequences:
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'sequence "{name}" already exists')
+        opt = stmt.options
+        if opt.increment == 0:
+            raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "INCREMENT must not be zero")
+        min_value = opt.min_value if opt.min_value is not None else (1 if opt.increment > 0 else -(2**63))
+        max_value = opt.max_value if opt.max_value is not None else ((2**63 - 1) if opt.increment > 0 else -1)
+        start = opt.start
+        if min_value >= max_value or start < min_value or start > max_value:
+            raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "invalid sequence bounds")
+        new_catalog = self.catalog.clone()
+        new_catalog.sequences[name] = SequenceDef(
+            name=name, start_value=start, increment=opt.increment,
+            min_value=min_value, max_value=max_value, cycle=opt.cycle,
+            next_value=start, owner=self._current_username(),
+        )
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_sequence(self, stmt: DropSequenceStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        dropped = False
+        for raw_name in stmt.names:
+            name = self.catalog.resolve_sequence(
+                raw_name, self.context.search_path if self.context else ("public",)
+            )
+            if name is None:
+                if stmt.if_exists:
+                    continue
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'sequence "{raw_name}" does not exist')
+            seq = new_catalog.sequences[name]
+            if self.context is not None and not self.context.principal.superuser and self.context.principal.name != seq.owner:
+                raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for sequence "{name}"')
+            del new_catalog.sequences[name]
+            new_catalog.grants = [g for g in new_catalog.grants if not (g.object_type == "sequence" and g.object_name == name)]
+            dropped = True
+        if dropped:
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_alter_table(self, stmt: AlterTableStmt) -> ExecutionResult:
+        resolved = self._resolve_relation(stmt.table)
+        if resolved is None or resolved not in self.catalog.tables:
+            raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{stmt.table}" does not exist')
+        old_table = self.catalog.tables[resolved]
+        if self.context is not None and not self.context.principal.superuser and old_table.owner not in self.context.principal.roles:
+            raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for table "{resolved}"')
+        action = stmt.action
+        new_catalog = self.catalog.clone()
+        draft = new_catalog.tables[resolved]
+        binder = Binder(new_catalog, [], self.context)
+        if action == "rename_table":
+            new_name = stmt.new_name or ""
+            if "." not in new_name:
+                schema = self.catalog.schema_of(resolved)
+                new_name = new_name if schema == "public" else schema + "." + new_name
+            if self._relation_name_taken(new_catalog, new_name) or new_name in new_catalog.indexes:
+                raise SqlError(sql_errors.DUPLICATE_TABLE, f'relation "{new_name}" already exists')
+            del new_catalog.tables[resolved]
+            draft.name = new_name
+            new_catalog.tables[new_name] = draft
+            for table in new_catalog.tables.values():
+                for fk in table.foreign_keys:
+                    if fk.ref_table == resolved:
+                        fk.ref_table = new_name
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "owner":
+            if stmt.new_name not in new_catalog.roles:
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{stmt.new_name}" does not exist')
+            draft.owner = stmt.new_name
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "rename_column":
+            old_name, new_name = stmt.column, stmt.new_name
+            column = draft.column(old_name or "")
+            if column is None:
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{old_name}" does not exist')
+            if draft.column(new_name or "") is not None:
+                raise SqlError(sql_errors.DUPLICATE_COLUMN, f'column "{new_name}" already exists')
+            column.name = new_name
+            draft.primary_key = [new_name if c == old_name else c for c in draft.primary_key]
+            for item in draft.uniques:
+                item.columns = [new_name if c == old_name else c for c in item.columns]
+            for fk in draft.foreign_keys:
+                fk.columns = [new_name if c == old_name else c for c in fk.columns]
+            for table in new_catalog.tables.values():
+                for fk in table.foreign_keys:
+                    if fk.ref_table == resolved:
+                        fk.ref_columns = [new_name if c == old_name else c for c in fk.ref_columns]
+            for idx in new_catalog.indexes_for_table(draft.table_id):
+                idx.columns = [new_name if c == old_name else c for c in idx.columns]
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action in ("set_default", "drop_default", "set_not_null", "drop_not_null"):
+            column = draft.column(stmt.column or "")
+            if column is None:
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{stmt.column}" does not exist')
+            if action == "set_default":
+                if stmt.default_sql is None:
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "default expression is missing")
+                old = column.default_sql
+                column.default_sql = stmt.default_sql
+                try:
+                    self._validate_default_definition(column, binder)
+                except SqlError:
+                    column.default_sql = old
+                    raise
+            elif action == "drop_default":
+                column.default_sql = None
+            elif action == "set_not_null":
+                idx = draft.column_index(column.name)
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                if any(row[idx] is None for _rid, row in rows):
+                    raise SqlError(sql_errors.NOT_NULL_VIOLATION,
+                                   f'column "{column.name}" contains null values')
+                column.nullable = False
+            else:
+                if column.name in draft.primary_key:
+                    raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED,
+                                   "cannot drop NOT NULL from a primary-key column")
+                column.nullable = True
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "alter_type":
+            column = draft.column(stmt.column or "")
+            if column is None:
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{stmt.column}" does not exist')
+            if stmt.type_spec is None:
+                raise SqlError(sql_errors.SYNTAX_ERROR, "ALTER COLUMN TYPE is missing a type")
+            target = resolve_type_spec(stmt.type_spec)
+            old_column = copy.deepcopy(column)
+            column.type_code = target.code
+            column.type_name = target.type_name
+            column.length = target.length
+            column.precision = target.precision
+            column.scale = target.scale
+            column.int_bits = target.int_bits
+            if column.default_sql is not None:
+                try:
+                    self._validate_default_definition(column, binder)
+                except SqlError:
+                    column.default_sql = old_column.default_sql
+                    raise
+            old_type = sql_type_from_column(old_column)
+            new_type = sql_type_from_column(column)
+            new_table = copy.deepcopy(draft)
+            position = old_table.column_index(old_column.name)
+
+            def cast_column(row):
+                values = list(row)
+                if values[position] is not None:
+                    values[position] = cast_value(values[position], old_type, new_type)
+                return tuple(values)
+
+            self._rebuild_table(new_catalog, resolved, new_table, old_table, cast_column)
+            return _command_result()
+        if action == "add_column":
+            spec = stmt.constraint
+            if not hasattr(spec, "type_spec"):
+                raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "unsupported ADD COLUMN form")
+            if draft.column(spec.name) is not None:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.DUPLICATE_COLUMN, f'column "{spec.name}" already exists')
+            if spec.primary_key or spec.constraints or spec.identity is not None:
+                raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED,
+                               "ADD COLUMN supports only NOT NULL and DEFAULT")
+            sql_type = resolve_type_spec(spec.type_spec)
+            column = ColumnDef(
+                name=spec.name, type_code=sql_type.code, type_name=sql_type.type_name,
+                nullable=not spec.not_null, length=sql_type.length,
+                precision=sql_type.precision, scale=sql_type.scale,
+                int_bits=sql_type.int_bits, default_sql=spec.default_sql,
+            )
+            plan = None
+            if column.default_sql is not None:
+                plan = self._validate_default_definition(column, binder)
+            if not column.nullable and plan is None:
+                existing = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                if existing:
+                    raise SqlError(sql_errors.NOT_NULL_VIOLATION,
+                                   f'column "{column.name}" contains null values')
+            draft.columns.append(column)
+            new_table = copy.deepcopy(draft)
+            def add_transform(row):
+                return tuple(row) + ((self._eval(plan, EvalEnv((), None)) if plan is not None else None),)
+            self._rebuild_table(new_catalog, resolved, new_table, old_table, add_transform)
+            return _command_result()
+        if action == "drop_column":
+            name = stmt.column or ""
+            column = draft.column(name)
+            if column is None:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{name}" does not exist')
+            refs = (
+                name in draft.primary_key
+                or any(name in u.columns for u in draft.uniques)
+                or any(name in f.columns for f in draft.foreign_keys)
+                or any(name in i.columns for i in new_catalog.indexes_for_table(draft.table_id))
+                or any(f.ref_table == resolved and name in f.ref_columns
+                       for t in new_catalog.tables.values() for f in t.foreign_keys)
+            )
+            if refs and not stmt.cascade:
+                raise SqlError(sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                               f'cannot drop column "{name}" because objects depend on it')
+            if refs:
+                draft.primary_key = [c for c in draft.primary_key if c != name]
+                draft.uniques = [u for u in draft.uniques if name not in u.columns]
+                draft.foreign_keys = [f for f in draft.foreign_keys if name not in f.columns]
+                for idx_name in [i.name for i in new_catalog.indexes_for_table(draft.table_id)
+                                 if name in i.columns]:
+                    del new_catalog.indexes[idx_name]
+                for table in new_catalog.tables.values():
+                    for fk in list(table.foreign_keys):
+                        if fk.ref_table == resolved and name in fk.ref_columns:
+                            table.foreign_keys.remove(fk)
+            idx = draft.column_index(name)
+            draft.columns = [c for c in draft.columns if c.name != name]
+            new_table = copy.deepcopy(draft)
+            def drop_transform(row):
+                return tuple(v for i, v in enumerate(row) if i != idx)
+            self._rebuild_table(new_catalog, resolved, new_table, old_table, drop_transform)
+            return _command_result()
+        if action == "drop_constraint":
+            name = stmt.constraint_name or ""
+            found = False
+            before = len(draft.checks)
+            draft.checks = [c for c in draft.checks if c.name != name]
+            found = len(draft.checks) != before
+            before = len(draft.uniques)
+            draft.uniques = [u for u in draft.uniques if u.name != name]
+            found = found or len(draft.uniques) != before
+            before = len(draft.foreign_keys)
+            draft.foreign_keys = [f for f in draft.foreign_keys if f.name != name]
+            found = found or len(draft.foreign_keys) != before
+            dropped_indexes = []
+            for idx in list(new_catalog.indexes_for_table(draft.table_id)):
+                if idx.constraint in ("primary_key", "unique") and idx.constraint_name == name:
+                    if idx.constraint == "primary_key":
+                        draft.primary_key = []
+                    del new_catalog.indexes[idx.name]
+                    dropped_indexes.append(idx)
+                    found = True
+            if not found:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'constraint "{name}" does not exist')
+            persist_catalog(self.gateway, new_catalog)
+            for idx in dropped_indexes:
+                self.gateway.drop_index(idx.index_id)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "add_constraint":
+            constraint = stmt.constraint
+            existing_names = (
+                {u.name for u in draft.uniques}
+                | {f.name for f in draft.foreign_keys}
+                | {c.name for c in draft.checks}
+            )
+            name = getattr(constraint, "name", None)
+            if isinstance(constraint, PrimaryKeyConstraint):
+                columns = list(constraint.columns)
+                self._validate_columns_exist(draft, columns)
+                if draft.primary_key:
+                    raise SqlError(sql_errors.INVALID_TABLE_DEFINITION, "table already has a primary key")
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                indices = [draft.column_index(col) for col in columns]
+                if any(row[i] is None for _rid, row in rows for i in indices):
+                    raise SqlError(sql_errors.NOT_NULL_VIOLATION, "primary key columns contain null values")
+                for col in columns:
+                    draft.column(col).nullable = False
+                draft.primary_key = columns
+                index_name = name or self._generate_relation_name(f"__pk_{resolved}", set(new_catalog.indexes) | set(new_catalog.tables))
+                if index_name in new_catalog.indexes or index_name in new_catalog.tables:
+                    raise SqlError(sql_errors.DUPLICATE_TABLE, f'relation "{index_name}" already exists')
+                idx = IndexDef(
+                    index_id=new_catalog.allocate_index_id(), name=index_name,
+                    table_id=draft.table_id, columns=columns, unique=True,
+                    constraint="primary_key", constraint_name=index_name,
+                )
+                new_catalog.indexes[index_name] = idx
+                persist_catalog(self.gateway, new_catalog)
+                self.gateway.create_index(idx.index_id, draft.key_types(columns), True)
+                self.index_maintainer.populate_new_index(draft, idx, rows)
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            if isinstance(constraint, UniqueConstraint):
+                columns = list(constraint.columns)
+                self._validate_columns_exist(draft, columns)
+                if name is not None and (name in new_catalog.indexes or name in existing_names):
+                    raise SqlError(sql_errors.DUPLICATE_OBJECT, f'constraint "{name}" already exists')
+                index_name = name or self._generate_relation_name(f"__uq_{resolved}", set(new_catalog.indexes) | set(new_catalog.tables))
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                draft.uniques.append(UniqueDef(name=index_name, columns=columns))
+                idx = IndexDef(
+                    index_id=new_catalog.allocate_index_id(), name=index_name,
+                    table_id=draft.table_id, columns=columns, unique=True,
+                    constraint="unique", constraint_name=index_name,
+                )
+                new_catalog.indexes[index_name] = idx
+                persist_catalog(self.gateway, new_catalog)
+                self.gateway.create_index(idx.index_id, draft.key_types(columns), True)
+                try:
+                    self.index_maintainer.populate_new_index(draft, idx, rows)
+                except SqlError:
+                    raise
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            if isinstance(constraint, CheckConstraint):
+                if name is None:
+                    name = self._generate_local_name(f"__ck_{resolved}", existing_names)
+                if name in existing_names:
+                    raise SqlError(sql_errors.DUPLICATE_OBJECT, f'constraint "{name}" already exists')
+                bound = self._validate_check_definition(draft, constraint.expr_sql or "", binder)
+                for _rid, row in self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                ):
+                    result = self._eval(bound, EvalEnv(row))
+                    if result is False:
+                        raise SqlError(sql_errors.CHECK_VIOLATION, f'check constraint "{name}" is violated by existing row')
+                draft.checks.append(CheckDef(name=name, expression_sql=constraint.expr_sql or ""))
+                persist_catalog(self.gateway, new_catalog)
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            if isinstance(constraint, ForeignKeyConstraint):
+                columns = list(constraint.columns)
+                self._validate_columns_exist(draft, columns)
+                ref_table_name = self.catalog.resolve_relation(
+                    constraint.ref_table, self.context.search_path if self.context else ("public",)
+                )
+                if ref_table_name is None or ref_table_name not in new_catalog.tables:
+                    raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{constraint.ref_table}" does not exist')
+                ref_table = new_catalog.tables[ref_table_name]
+                ref_columns = list(constraint.ref_columns) if constraint.ref_columns is not None else list(ref_table.primary_key)
+                if not ref_columns or len(ref_columns) != len(columns):
+                    raise SqlError("42830", "foreign key column count does not match referenced key")
+                for ref_col in ref_columns:
+                    if ref_table.column(ref_col) is None:
+                        raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{ref_col}" does not exist')
+                if not has_unique_key(new_catalog, ref_table, ref_columns):
+                    raise SqlError("42830", "there is no unique constraint matching referenced columns")
+                fk_name = name or self._generate_local_name(f"__fk_{resolved}", existing_names)
+                if fk_name in existing_names:
+                    raise SqlError(sql_errors.DUPLICATE_OBJECT, f'constraint "{fk_name}" already exists')
+                fk = ForeignKeyDef(
+                    name=fk_name, columns=columns, ref_table=ref_table_name,
+                    ref_columns=ref_columns,
+                    on_delete=getattr(constraint, "on_delete", "NO ACTION"),
+                    on_update=getattr(constraint, "on_update", "NO ACTION"),
+                )
+                draft.foreign_keys.append(fk)
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                self._validate_outgoing_fks(draft, [row for _rid, row in rows])
+                persist_catalog(self.gateway, new_catalog)
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "unsupported constraint type")
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"ALTER TABLE {action} is not supported")
+
+    def _rebuild_table(self, new_catalog, resolved, new_table, old_table, transform):
+        old_indexes = self.catalog.indexes_for_table(old_table.table_id)
+        new_table.table_id = new_catalog.allocate_table_id()
+        new_indexes = []
+        for index in list(new_catalog.indexes_for_table(old_table.table_id)):
+            del new_catalog.indexes[index.name]
+            rebuilt = copy.deepcopy(index)
+            rebuilt.index_id = new_catalog.allocate_index_id()
+            rebuilt.table_id = new_table.table_id
+            new_catalog.indexes[rebuilt.name] = rebuilt
+            new_indexes.append(rebuilt)
+        new_catalog.tables[resolved] = new_table
+        persist_catalog(self.gateway, new_catalog)
+        self.gateway.create_table(new_table.table_id, new_table.column_types)
+        for index in new_indexes:
+            self.gateway.create_index(
+                index.index_id, new_table.key_types(index.columns), index.unique
+            )
+        rows = self.gateway.table_scan(
+            old_table.table_id, old_table.column_types, after_rid=None, limit=None
+        )
+        for _rid, row in rows:
+            new_row = normalize_and_check_row(new_table, transform(row))
+            new_rid = self.gateway.table_insert(
+                new_table.table_id, new_table.column_types, new_row
+            )
+            self.index_maintainer.insert_row(new_table, new_indexes, new_rid, new_row)
+        for index in old_indexes:
+            self.gateway.drop_index(index.index_id)
+        self.gateway.drop_table(old_table.table_id)
+        self.catalog.replace(new_catalog)
+
+    def _execute_create_function(self, stmt: CreateFunctionStmt) -> ExecutionResult:
+        language = stmt.language.lower()
+        is_trigger_function = getattr(stmt.return_type, "name", "").lower() == "trigger"
+        if is_trigger_function:
+            if language not in ("plpgsql",):
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "trigger functions require LANGUAGE plpgsql",
+                )
+            if stmt.args:
+                raise SqlError(
+                    sql_errors.SYNTAX_ERROR,
+                    "trigger functions take no arguments",
+                )
+        elif language != "sql":
+            raise SqlError(
+                sql_errors.FEATURE_NOT_SUPPORTED,
+                "only LANGUAGE sql scalar functions and plpgsql trigger functions are supported",
+            )
+        if not stmt.body.strip():
+            raise SqlError(sql_errors.SYNTAX_ERROR, "function body must not be empty")
+        arg_defs = []
+        seen_args = set()
+        for arg_name, arg_type_spec, default_sql in stmt.args:
+            if arg_name in seen_args:
+                raise SqlError(sql_errors.DUPLICATE_COLUMN, f'duplicate argument "{arg_name}"')
+            seen_args.add(arg_name)
+            arg_type = resolve_type_spec(arg_type_spec)
+            arg_defs.append((arg_name, arg_type.type_name, default_sql))
+        signature_types = tuple(arg[1].lower() for arg in arg_defs)
+        existing_candidates = []
+        primary = self.catalog.functions.get(stmt.name)
+        if primary is not None:
+            existing_candidates.append(primary)
+        existing_candidates.extend(
+            item for item in self.catalog.function_overloads if item.name == stmt.name
+        )
+        if any(tuple(arg[1].lower() for arg in item.args) == signature_types for item in existing_candidates):
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'function "{stmt.name}" with the same argument types already exists')
+        return_type_name = (
+            "trigger" if is_trigger_function
+            else resolve_type_spec(stmt.return_type).type_name
+        )
+        new_catalog = self.catalog.clone()
+        definition = FunctionDef(
+            name=stmt.name,
+            args=arg_defs,
+            return_type=return_type_name,
+            language="plpgsql" if is_trigger_function else "sql",
+            body=stmt.body,
+            volatility=stmt.volatility,
+            security=stmt.security,
+            owner=self._current_username(),
+        )
+        if stmt.name not in new_catalog.functions:
+            new_catalog.functions[stmt.name] = definition
+        else:
+            new_catalog.function_overloads.append(definition)
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_function(self, stmt: DropFunctionStmt) -> ExecutionResult:
+        name = stmt.name
+        target_types = None
+        if stmt.arg_types:
+            target_types = tuple(
+                resolve_type_spec(spec).type_name.lower() for spec in stmt.arg_types
+            )
+        new_catalog = self.catalog.clone()
+        primary = new_catalog.functions.get(name)
+        overloads = [item for item in new_catalog.function_overloads if item.name == name]
+        removed = False
+        if target_types is None:
+            if primary is not None:
+                del new_catalog.functions[name]
+                removed = True
+            if overloads:
+                new_catalog.function_overloads = [
+                    item for item in new_catalog.function_overloads if item.name != name
+                ]
+                removed = True
+        elif primary is not None and tuple(arg[1].lower() for arg in primary.args) == target_types:
+            del new_catalog.functions[name]
+            removed = True
+            remaining = [item for item in new_catalog.function_overloads if item.name == name]
+            if remaining:
+                new_catalog.functions[name] = remaining[0]
+                new_catalog.function_overloads.remove(remaining[0])
+        else:
+            match = next(
+                (
+                    item for item in new_catalog.function_overloads
+                    if item.name == name
+                    and tuple(arg[1].lower() for arg in item.args) == target_types
+                ),
+                None,
+            )
+            if match is not None:
+                new_catalog.function_overloads.remove(match)
+                removed = True
+        if not removed:
+            if stmt.if_exists:
+                return _command_result()
+            raise SqlError(sql_errors.UNDEFINED_FUNCTION, f'function "{name}" does not exist')
+        if name not in new_catalog.functions and not any(
+            item.name == name for item in new_catalog.function_overloads
+        ):
+            new_catalog.grants = [
+                grant for grant in new_catalog.grants
+                if not (grant.object_type == "function" and grant.object_name == name)
+            ]
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_create_trigger(self, stmt: CreateTriggerStmt) -> ExecutionResult:
+        resolved = self._resolve_relation(stmt.table)
+        if resolved is None or resolved not in self.catalog.tables:
+            raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{stmt.table}" does not exist')
+        table = self.catalog.tables[resolved]
+        if stmt.name in self.catalog.triggers:
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'trigger "{stmt.name}" already exists')
+        function = self.catalog.functions.get(stmt.function_name)
+        if function is None or function.return_type.lower() != "trigger":
+            raise SqlError(
+                sql_errors.UNDEFINED_FUNCTION,
+                f'function "{stmt.function_name}" is not a trigger function',
+            )
+        new_catalog = self.catalog.clone()
+        new_catalog.triggers[stmt.name] = TriggerDef(
+            name=stmt.name,
+            table_name=resolved,
+            timing=stmt.timing.upper(),
+            events=[event.upper() for event in stmt.events],
+            orientation=stmt.orientation.upper(),
+            function_name=stmt.function_name,
+            owner=self._current_username(),
+        )
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_trigger(self, stmt: DropTriggerStmt) -> ExecutionResult:
+        trigger = self.catalog.triggers.get(stmt.name)
+        if trigger is None:
+            if stmt.if_exists:
+                return _command_result()
+            raise SqlError(sql_errors.UNDEFINED_OBJECT, f'trigger "{stmt.name}" does not exist')
+        new_catalog = self.catalog.clone()
+        del new_catalog.triggers[stmt.name]
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    # -- row-level triggers --------------------------------------------
+    def _fire_statement_triggers(self, table, timing, event):
+        for trig in sorted(self.catalog.triggers.values(), key=lambda item: item.name):
+            if (
+                trig.table_name == table.name
+                and trig.timing.upper() == timing
+                and event in trig.events
+                and trig.orientation.upper() == "STATEMENT"
+            ):
+                self._run_trigger_function(trig, table, None, None, event)
+
+    def _fire_row_triggers(self, table, timing, event, old_row, new_row):
+        triggers = [
+            trig for trig in sorted(self.catalog.triggers.values(), key=lambda item: item.name)
+            if trig.table_name == table.name
+            and trig.timing.upper() == timing
+            and event in trig.events
+            and trig.orientation.upper() == "ROW"
+        ]
+        if not triggers:
+            if timing == "BEFORE" and new_row is None:
+                return old_row
+            return new_row
+        if timing == "BEFORE":
+            current = new_row
+            for trig in triggers:
+                result = self._run_trigger_function(trig, table, old_row, current, event)
+                if result is None:
+                    return None
+                current = result
+            return current
+        for trig in triggers:
+            self._run_trigger_function(trig, table, old_row, new_row, event)
+        return new_row
+
+    def _run_trigger_function(self, trig, table, old_row, new_row, event):
+        function = self.catalog.functions.get(trig.function_name)
+        if function is None or function.return_type.lower() != "trigger":
+            raise SqlError(
+                sql_errors.UNDEFINED_FUNCTION,
+                f'function "{trig.function_name}" is not a trigger function',
+            )
+        depth = self.context.trigger_depth if self.context is not None else 0
+        if depth >= 16:
+            raise SqlError(sql_errors.PROGRAM_LIMIT_EXCEEDED, "trigger recursion limit exceeded")
+        columns = table.columns
+        old_tuple = old_row if old_row is not None else tuple([None] * len(columns))
+        new_tuple = new_row if new_row is not None else tuple([None] * len(columns))
+        scope_columns = [
+            ScopeColumn("old", col.name, sql_type_from_column(col), idx)
+            for idx, col in enumerate(columns)
+        ] + [
+            ScopeColumn("new", col.name, sql_type_from_column(col), len(columns) + idx)
+            for idx, col in enumerate(columns)
+        ]
+        trigger_scope = Scope(scope_columns)
+        values = list(old_tuple) + list(new_tuple)
+        new_values = list(new_tuple)
+        tokens = tokenize(re.sub(r"\.\.", " TO ", function.body))
+        position = 0
+        no_return = object()
+        local_values: list[Any] = []
+        local_types: list[Any] = []
+        local_defaults: list[Any] = []
+        variable_positions: dict[str, int] = {}
+
+        def is_word(word):
+            return (
+                position < len(tokens)
+                and tokens[position].kind == "WORD"
+                and tokens[position].value.lower() == word
+            )
+
+        def is_semicolon():
+            return (
+                position < len(tokens)
+                and tokens[position].kind == "PUNCT"
+                and tokens[position].value == ";"
+            )
+
+        if is_word("declare"):
+            position += 1
+            while position < len(tokens) and not is_word("begin"):
+                if is_semicolon():
+                    position += 1
+                    continue
+                variable_name = tokens[position].value
+                position += 1
+                type_start = position
+                while (
+                    position < len(tokens)
+                    and not is_semicolon()
+                    and not (tokens[position].kind == "OP" and tokens[position].value in ("=", ":"))
+                ):
+                    position += 1
+                type_tokens = tokens[type_start:position]
+                default_tokens = None
+                if position < len(tokens) and tokens[position].kind == "OP":
+                    if tokens[position].value == ":":
+                        position += 1
+                    if position < len(tokens) and tokens[position].kind == "OP" and tokens[position].value == "=":
+                        position += 1
+                    default_start = position
+                    while position < len(tokens) and not is_semicolon():
+                        position += 1
+                    default_tokens = tokens[default_start:position]
+                if is_semicolon():
+                    position += 1
+                if not type_tokens:
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "variable declaration is missing a type")
+                type_name = " ".join(token.value for token in type_tokens)
+                try:
+                    variable_type = function_sql_type(type_name)
+                except SqlError:
+                    variable_type = function_sql_type(type_tokens[0].value.lower())
+                local_index = len(local_values)
+                variable_positions[variable_name.lower()] = local_index
+                trigger_scope.columns.append(ScopeColumn(
+                    None, variable_name, variable_type,
+                    2 * len(columns) + local_index,
+                ))
+                local_values.append(None)
+                local_types.append(variable_type)
+                local_defaults.append(default_tokens)
+            if is_word("begin"):
+                position += 1
+
+        def parse_block(stop_words):
+            nonlocal position
+            statements = []
+            while position < len(tokens):
+                if is_semicolon():
+                    position += 1
+                    continue
+                token = tokens[position]
+                if token.kind != "WORD":
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "unsupported trigger statement")
+                word = token.value.lower()
+                if word in stop_words:
+                    break
+                if word in ("begin", "declare", "null"):
+                    position += 1
+                    continue
+                if word == "if":
+                    position += 1
+                    condition_start = position
+                    while position < len(tokens) and not is_word("then"):
+                        position += 1
+                    if position >= len(tokens):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "IF is missing THEN")
+                    condition = tokens[condition_start:position]
+                    position += 1
+                    branches = [(condition, parse_block({"elsif", "else", "end"}))]
+                    while is_word("elsif"):
+                        position += 1
+                        condition_start = position
+                        while position < len(tokens) and not is_word("then"):
+                            position += 1
+                        if position >= len(tokens):
+                            raise SqlError(sql_errors.SYNTAX_ERROR, "ELSIF is missing THEN")
+                        condition = tokens[condition_start:position]
+                        position += 1
+                        branches.append((condition, parse_block({"elsif", "else", "end"})))
+                    else_statements = []
+                    if is_word("else"):
+                        position += 1
+                        else_statements = parse_block({"end"})
+                    if not is_word("end"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "IF is missing END IF")
+                    position += 1
+                    if is_word("if"):
+                        position += 1
+                    statements.append(("if", branches, else_statements))
+                    continue
+                if word == "while":
+                    position += 1
+                    condition_start = position
+                    while position < len(tokens) and not is_word("loop"):
+                        position += 1
+                    if position >= len(tokens):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "WHILE is missing LOOP")
+                    condition = tokens[condition_start:position]
+                    position += 1
+                    body = parse_block({"end"})
+                    if not is_word("end"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "WHILE is missing END LOOP")
+                    position += 1
+                    if not is_word("loop"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "WHILE is missing LOOP")
+                    position += 1
+                    statements.append(("while", condition, body))
+                    continue
+                if word == "for":
+                    position += 1
+                    if position >= len(tokens) or tokens[position].kind != "WORD":
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing a loop variable")
+                    loop_variable = tokens[position].value.lower()
+                    position += 1
+                    if not is_word("in"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing IN")
+                    position += 1
+                    reverse = False
+                    if is_word("reverse"):
+                        reverse = True
+                        position += 1
+                    range_start = position
+                    while position < len(tokens) and not is_word("loop"):
+                        position += 1
+                    if position >= len(tokens):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing LOOP")
+                    range_tokens = tokens[range_start:position]
+                    to_index = next(
+                        (
+                            idx for idx, token in enumerate(range_tokens)
+                            if token.kind == "WORD" and token.value.lower() == "to"
+                        ),
+                        None,
+                    )
+                    if to_index is None or to_index == 0 or to_index == len(range_tokens) - 1:
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR range must use start TO end or start..end")
+                    start_tokens = range_tokens[:to_index]
+                    end_tokens = range_tokens[to_index + 1:]
+                    position += 1
+                    body = parse_block({"end"})
+                    if not is_word("end"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing END LOOP")
+                    position += 1
+                    if not is_word("loop"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing LOOP")
+                    position += 1
+                    if loop_variable not in variable_positions:
+                        variable_type = int_type(32)
+                        local_index = len(local_values)
+                        variable_positions[loop_variable] = local_index
+                        trigger_scope.columns.append(ScopeColumn(
+                            None, loop_variable, variable_type,
+                            2 * len(columns) + local_index,
+                        ))
+                        local_values.append(None)
+                        local_types.append(variable_type)
+                        local_defaults.append(None)
+                    statements.append(("for", loop_variable, start_tokens, end_tokens, reverse, body))
+                    continue
+                if word in ("elsif", "else"):
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "unexpected branch keyword")
+                start = position
+                while position < len(tokens) and not is_semicolon():
+                    position += 1
+                statement_tokens = tokens[start:position]
+                if is_semicolon():
+                    position += 1
+                if word == "return":
+                    target = (
+                        statement_tokens[1].value.lower()
+                        if len(statement_tokens) > 1 and statement_tokens[1].kind == "WORD"
+                        else "new"
+                    )
+                    statements.append(("return", target))
+                elif word in ("new", "old"):
+                    statements.append(("assign", statement_tokens))
+                elif word == "raise":
+                    statements.append(("raise", statement_tokens))
+                elif word in variable_positions:
+                    statements.append(("assign_var", statement_tokens))
+                elif word == "select":
+                    into_index = next(
+                        (
+                            idx for idx, token in enumerate(statement_tokens)
+                            if token.kind == "WORD" and token.value.lower() == "into"
+                        ),
+                        None,
+                    )
+                    if into_index is None or into_index + 1 >= len(statement_tokens):
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "SELECT in trigger functions requires INTO a local variable",
+                        )
+                    target_variable = statement_tokens[into_index + 1].value.lower()
+                    if target_variable not in variable_positions:
+                        raise SqlError(
+                            sql_errors.UNDEFINED_OBJECT,
+                            f'variable "{target_variable}" does not exist',
+                        )
+                    select_tokens = (
+                        statement_tokens[:into_index]
+                        + statement_tokens[into_index + 2:]
+                    )
+                    statements.append(("select_into", target_variable, select_tokens))
+                elif word in ("insert", "update", "delete"):
+                    statements.append(("sql", statement_tokens))
+                elif word == "end":
+                    break
+                else:
+                    raise SqlError(
+                        sql_errors.FEATURE_NOT_SUPPORTED,
+                        "unsupported statement in trigger function",
+                    )
+            return statements
+
+        program = parse_block({"end"})
+
+        def bind_tokens(expr_tokens, expected):
+            ast = parse_expression(expr_tokens)
+            binder = Binder(self.catalog, [], self.context)
+            return binder._bind_expr(
+                ast, trigger_scope, expected=expected,
+                allow_aggregate=False, select_ctx=None,
+                view_stack=(), allow_columns=True,
+            )
+
+        def trigger_sql_literal(value: Any) -> str:
+            if value is None:
+                return "NULL"
+            if isinstance(value, bool):
+                return "TRUE" if value else "FALSE"
+            if isinstance(value, (int, Decimal)):
+                return str(value)
+            if isinstance(value, str):
+                return "'" + value.replace("'", "''") + "'"
+            if isinstance(value, datetime):
+                return "'" + value.isoformat() + "'"
+            if isinstance(value, date):
+                return "'" + value.isoformat() + "'"
+            if isinstance(value, (bytes, bytearray)):
+                return "decode('" + bytes(value).hex() + "', 'hex')"
+            return "'" + str(value).replace("'", "''") + "'"
+
+        def expand_trigger_sql(statement_tokens):
+            parts = []
+            index = 0
+            while index < len(statement_tokens):
+                token = statement_tokens[index]
+                if token.kind == "WORD":
+                    lowered = token.value.lower()
+                    if (
+                        lowered in ("new", "old")
+                        and index + 2 < len(statement_tokens)
+                        and statement_tokens[index + 1].value == "."
+                        and statement_tokens[index + 2].kind == "WORD"
+                    ):
+                        column_name = statement_tokens[index + 2].value
+                        try:
+                            column_index = table.column_index(column_name)
+                        except KeyError:
+                            raise SqlError(
+                                sql_errors.UNDEFINED_COLUMN,
+                                f'column "{column_name}" does not exist',
+                            ) from None
+                        source = new_values if lowered == "new" else old_tuple
+                        parts.append(trigger_sql_literal(source[column_index]))
+                        index += 3
+                        continue
+                    if lowered in variable_positions:
+                        parts.append(trigger_sql_literal(local_values[variable_positions[lowered]]))
+                        index += 1
+                        continue
+                    if lowered == "tg_op":
+                        parts.append(trigger_sql_literal(event))
+                        index += 1
+                        continue
+                    if lowered == "tg_table_name":
+                        parts.append(trigger_sql_literal(table.name))
+                        index += 1
+                        continue
+                parts.append(token.raw)
+                index += 1
+            return tokenize(" ".join(parts))
+
+        def env_values():
+            return tuple(list(old_tuple) + new_values + local_values)
+
+        for local_index, default_tokens in enumerate(local_defaults):
+            if default_tokens is not None:
+                bound_default = bind_tokens(default_tokens, local_types[local_index])
+                local_values[local_index] = self._eval(bound_default, EvalEnv(env_values()))
+
+        def execute_block(statements):
+            for statement in statements:
+                kind = statement[0]
+                if kind == "if":
+                    _, branches, else_statements = statement
+                    env = EvalEnv(env_values())
+                    chosen = None
+                    for condition_tokens, body_statements in branches:
+                        if self._eval(bind_tokens(condition_tokens, BOOL_TYPE), env) is True:
+                            chosen = execute_block(body_statements)
+                            break
+                    if chosen is None:
+                        chosen = execute_block(else_statements)
+                    if chosen is not no_return:
+                        return chosen
+                elif kind == "return":
+                    target = statement[1]
+                    if target == "null":
+                        return None
+                    if target == "old":
+                        return tuple(old_tuple) if old_row is not None else None
+                    return tuple(new_values)
+                elif kind == "while":
+                    _, condition_tokens, body_statements = statement
+                    iterations = 0
+                    while self._eval(
+                        bind_tokens(condition_tokens, BOOL_TYPE), EvalEnv(env_values())
+                    ) is True:
+                        iterations += 1
+                        if iterations > 10000:
+                            raise SqlError(
+                                sql_errors.PROGRAM_LIMIT_EXCEEDED,
+                                "WHILE loop iteration limit exceeded",
+                            )
+                        result = execute_block(body_statements)
+                        if result is not no_return:
+                            return result
+                elif kind == "for":
+                    _, variable_name, start_tokens, end_tokens, reverse, body_statements = statement
+                    local_index = variable_positions[variable_name]
+                    start_value = self._eval(
+                        bind_tokens(start_tokens, local_types[local_index]), EvalEnv(env_values())
+                    )
+                    end_value = self._eval(
+                        bind_tokens(end_tokens, local_types[local_index]), EvalEnv(env_values())
+                    )
+                    if (
+                        isinstance(start_value, bool)
+                        or isinstance(end_value, bool)
+                        or not isinstance(start_value, int)
+                        or not isinstance(end_value, int)
+                    ):
+                        raise SqlError(
+                            sql_errors.DATATYPE_MISMATCH,
+                            "FOR range bounds must be integers",
+                        )
+                    values_to_iterate = (
+                        range(start_value, end_value - 1, -1)
+                        if reverse
+                        else range(start_value, end_value + 1)
+                    )
+                    iterations = 0
+                    for loop_value in values_to_iterate:
+                        iterations += 1
+                        if iterations > 10000:
+                            raise SqlError(
+                                sql_errors.PROGRAM_LIMIT_EXCEEDED,
+                                "FOR loop iteration limit exceeded",
+                            )
+                        local_values[local_index] = loop_value
+                        result = execute_block(body_statements)
+                        if result is not no_return:
+                            return result
+                elif kind == "raise":
+                    message = next(
+                        (str(token.value) for token in statement[1] if token.kind == "STRING"),
+                        "trigger raised an exception",
+                    )
+                    raise SqlError("P0001", message)
+                elif kind == "assign":
+                    stmt_tokens = statement[1]
+                    first = stmt_tokens[0].value.lower()
+                    if first == "old":
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "assignments to OLD are not supported",
+                        )
+                    if len(stmt_tokens) < 5 or stmt_tokens[1].value != "." or stmt_tokens[2].kind != "WORD":
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "invalid trigger assignment")
+                    column_name = stmt_tokens[2].value
+                    try:
+                        column_index = table.column_index(column_name)
+                    except KeyError:
+                        raise SqlError(
+                            sql_errors.UNDEFINED_COLUMN,
+                            f'column "{column_name}" does not exist',
+                        ) from None
+                    expr_start = 4
+                    if stmt_tokens[3].value == ":" and len(stmt_tokens) > 4 and stmt_tokens[4].value == "=":
+                        expr_start = 5
+                    elif stmt_tokens[3].value != "=":
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "expected = or := in trigger assignment")
+                    bound = bind_tokens(
+                        stmt_tokens[expr_start:],
+                        sql_type_from_column(table.columns[column_index]),
+                    )
+                    new_values[column_index] = self._eval(
+                        bound, EvalEnv(env_values())
+                    )
+                elif kind == "assign_var":
+                    stmt_tokens = statement[1]
+                    variable_name = stmt_tokens[0].value.lower()
+                    local_index = variable_positions[variable_name]
+                    if len(stmt_tokens) < 3:
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "invalid variable assignment")
+                    if stmt_tokens[1].value == ":":
+                        if len(stmt_tokens) < 4 or stmt_tokens[2].value != "=":
+                            raise SqlError(sql_errors.SYNTAX_ERROR, "expected := in variable assignment")
+                        expr_start = 3
+                    elif stmt_tokens[1].value == "=":
+                        expr_start = 2
+                    else:
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "expected = or := in variable assignment")
+                    bound = bind_tokens(stmt_tokens[expr_start:], local_types[local_index])
+                    local_values[local_index] = self._eval(bound, EvalEnv(env_values()))
+                elif kind == "sql":
+                    sql_tokens = expand_trigger_sql(statement[1])
+                    sql_ast = parse_statement(sql_tokens)
+                    self.execute(sql_ast, [])
+                elif kind == "select_into":
+                    target_variable, select_tokens = statement[1], statement[2]
+                    sql_tokens = expand_trigger_sql(select_tokens)
+                    select_ast = parse_select(sql_tokens)
+                    select_binder = Binder(self.catalog, [], self.context)
+                    bound_select = select_binder.bind_select(select_ast)
+                    if len(bound_select.output_columns) != 1:
+                        raise SqlError(
+                            sql_errors.CARDINALITY_VIOLATION,
+                            "SELECT INTO requires exactly one result column",
+                        )
+                    self.planner.plan(bound_select)
+                    selected_rows = self._execute_select(bound_select)
+                    if len(selected_rows) > 1:
+                        raise SqlError(
+                            sql_errors.CARDINALITY_VIOLATION,
+                            "SELECT INTO returned more than one row",
+                        )
+                    local_values[variable_positions[target_variable]] = (
+                        selected_rows[0][0] if selected_rows else None
+                    )
+            return no_return
+
+        if self.context is not None:
+            self.context.trigger_depth = depth + 1
+        try:
+            result = execute_block(program)
+        finally:
+            if self.context is not None:
+                self.context.trigger_depth = depth
+        if result is not no_return:
+            return result
+        if new_row is None:
+            return tuple(old_tuple) if old_row is not None else None
+        return tuple(new_values)

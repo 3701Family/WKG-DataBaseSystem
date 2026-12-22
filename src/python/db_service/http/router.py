@@ -14,6 +14,7 @@ class Route:
     name: str
     session_id: str | None
     allowed_methods: tuple[str, ...]
+    version: int = 1
 
 
 def _not_found() -> AppError:
@@ -35,7 +36,7 @@ def _method_not_allowed(allowed: tuple[str, ...]) -> AppError:
     )
 
 
-def resolve_route(method: str, raw_target: str) -> Route:
+def resolve_route(method: str, raw_target: str, *, enable_v1: bool = True) -> Route:
     """Match a request target, raising the protocol's 404/405 JSON errors."""
 
     try:
@@ -43,32 +44,32 @@ def resolve_route(method: str, raw_target: str) -> Route:
     except Exception:
         raise _not_found() from None
     route: Route | None = None
-    if path == "/api/v1/health":
-        route = Route("health", None, ("GET",))
-    elif path == "/api/v1/sessions":
-        route = Route("create_session", None, ("POST",))
-    elif path.startswith("/api/v1/sessions/"):
-        remainder = path[len("/api/v1/sessions/") :]
-        parts = remainder.split("/")
-        if len(parts) == 1 and parts[0] != "":
-            try:
-                session_id = unquote(parts[0], errors="strict")
-            except UnicodeDecodeError:
-                raise _not_found() from None
-            route = Route(
-                "delete_session",
-                session_id,
-                ("DELETE",),
-            )
-        elif len(parts) == 2 and parts[0] != "" and parts[1] in (
-            "execute",
-            "script",
-        ):
-            try:
-                session_id = unquote(parts[0], errors="strict")
-            except UnicodeDecodeError:
-                raise _not_found() from None
-            route = Route(parts[1], session_id, ("POST",))
+    for prefix, version in (("/api/v2", 2), ("/api/v1", 1)):
+        if version == 1 and not enable_v1:
+            continue
+        if path == f"{prefix}/health":
+            route = Route("health", None, ("GET",), version)
+            break
+        if path == f"{prefix}/sessions":
+            route = Route("create_session", None, ("POST",), version)
+            break
+        if path.startswith(f"{prefix}/sessions/"):
+            remainder = path[len(f"{prefix}/sessions/") :]
+            parts = remainder.split("/")
+            if len(parts) == 1 and parts[0] != "":
+                try:
+                    session_id = unquote(parts[0], errors="strict")
+                except UnicodeDecodeError:
+                    raise _not_found() from None
+                route = Route("delete_session", session_id, ("DELETE",), version)
+                break
+            if len(parts) == 2 and parts[0] != "" and parts[1] in ("execute", "script"):
+                try:
+                    session_id = unquote(parts[0], errors="strict")
+                except UnicodeDecodeError:
+                    raise _not_found() from None
+                route = Route(parts[1], session_id, ("POST",), version)
+                break
     if route is None:
         raise _not_found()
     if method not in route.allowed_methods:

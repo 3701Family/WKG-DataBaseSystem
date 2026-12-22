@@ -4,10 +4,12 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "index/bplus_tree.hpp"
+#include "storage/crypto.hpp"
 #include "storage/table.hpp"
 
 namespace db_hotpath {
@@ -58,7 +60,9 @@ struct IndexData {
 // serializes calls with its engine-level lock.
 class Engine : public std::enable_shared_from_this<Engine> {
 public:
-    static std::shared_ptr<Engine> open(const std::string& utf8_directory);
+    static std::shared_ptr<Engine> open(
+        const std::string& utf8_directory,
+        const SecretKey* encryption_key = nullptr);
 
     ~Engine();
     Engine(const Engine&) = delete;
@@ -69,6 +73,12 @@ public:
     }
     [[nodiscard]] bool in_transaction() const noexcept {
         return active_tx_;
+    }
+    [[nodiscard]] const std::string& recovery_status() const noexcept {
+        return recovery_status_;
+    }
+    [[nodiscard]] bool is_encrypted() const noexcept {
+        return encrypted_;
     }
 
     void ensure_open() const;
@@ -113,10 +123,16 @@ public:
     bool closed_ = false;
     bool active_tx_ = false;
     bool rid_highwater_dirty_ = false;
+    bool encrypted_ = false;
+    std::optional<SecretKey> encryption_key_;
+    std::string recovery_status_ = "clean";
+    std::uint64_t wal_next_sequence_ = 1;
+    bool wal_last_record_clean_ = false;
 
 private:
     Engine() = default;
     void rollback_pending();
+    void persist_current_state();
 };
 
 }  // namespace db_hotpath

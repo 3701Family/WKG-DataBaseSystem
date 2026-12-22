@@ -168,6 +168,16 @@ class SelectStmt:
     limit: Any | None = None
     offset: Any | None = None
     distinct: bool = False
+    for_update: bool = False
+    ctes: list[Any] = field(default_factory=list)
+
+
+@dataclass
+class SetOpStmt:
+    kind: str  # union / intersect / except
+    all: bool
+    left: Any
+    right: Any
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +227,8 @@ class ConstraintSpec:
     expr_sql: str | None = None
     ref_table: str | None = None
     ref_columns: list[str] | None = None
+    on_delete: str = "NO ACTION"
+    on_update: str = "NO ACTION"
 
 
 @dataclass
@@ -227,6 +239,7 @@ class ColumnSpec:
     primary_key: bool = False
     default_sql: str | None = None
     constraints: list[ConstraintSpec] = field(default_factory=list)
+    identity: str | None = None  # "ALWAYS" / "BY DEFAULT" / None
 
 
 @dataclass
@@ -253,6 +266,8 @@ class ForeignKeyConstraint:
     columns: list[str]
     ref_table: str
     ref_columns: list[str] | None
+    on_delete: str = "NO ACTION"
+    on_update: str = "NO ACTION"
 
 
 @dataclass
@@ -306,6 +321,138 @@ class TxStmt:
     kind: str  # begin, commit, rollback
 
 
+@dataclass
+class SavepointStmt:
+    kind: str  # savepoint, rollback_to, release
+    name: str
+
+
+@dataclass
+class CreateSchemaStmt:
+    name: str
+    if_not_exists: bool = False
+    owner: str | None = None
+
+
+@dataclass
+class DropSchemaStmt:
+    names: list[str]
+    if_exists: bool = False
+    cascade: bool = False
+
+
+@dataclass
+class RoleStmt:
+    kind: str  # create_user, create_role, alter_user, drop_user, drop_role
+    name: str
+    password: str | None = None
+    disabled: bool | None = None
+    memberships: list[str] = field(default_factory=list)
+    if_exists: bool = False
+    cascade: bool = False
+
+
+@dataclass
+class GrantStmt:
+    action: str  # grant / revoke
+    privileges: list[str]
+    object_type: str | None
+    objects: list[str]
+    grantees: list[str]
+    grant_option: bool = False
+    revoke_grant_option: bool = False
+    cascade: bool = False
+    grantor: str | None = None
+    column_privileges: list[tuple[str, list[str]]] = field(default_factory=list)
+
+
+@dataclass
+class SequenceOptions:
+    start: int = 1
+    increment: int = 1
+    min_value: int | None = None
+    max_value: int | None = None
+    cycle: bool = False
+
+
+@dataclass
+class CreateSequenceStmt:
+    name: str
+    options: SequenceOptions = field(default_factory=SequenceOptions)
+    if_not_exists: bool = False
+
+
+@dataclass
+class DropSequenceStmt:
+    names: list[str]
+    if_exists: bool = False
+    cascade: bool = False
+
+
+@dataclass
+class AlterTableStmt:
+    table: str
+    action: str
+    column: str | None = None
+    new_name: str | None = None
+    type_spec: TypeSpec | None = None
+    default_expr: Any | None = None
+    default_sql: str | None = None
+    constraint: Any | None = None
+    constraint_name: str | None = None
+    if_exists: bool = False
+    cascade: bool = False
+
+
+@dataclass
+class SetStmt:
+    name: str
+    value: Any
+    local: bool = False
+    transaction: bool = False
+    is_show: bool = False
+    is_reset: bool = False
+
+
+@dataclass
+class CreateFunctionStmt:
+    name: str
+    args: list[tuple[str, TypeSpec, str | None]]
+    return_type: TypeSpec
+    language: str
+    body: str
+    volatility: str = "VOLATILE"
+    security: str = "INVOKER"
+    if_not_exists: bool = False
+
+
+@dataclass
+class DropFunctionStmt:
+    name: str
+    arg_types: list[TypeSpec] = field(default_factory=list)
+    if_exists: bool = False
+    cascade: bool = False
+
+
+@dataclass
+class CreateTriggerStmt:
+    name: str
+    table: str
+    timing: str
+    events: list[str]
+    orientation: str
+    function_name: str
+    if_not_exists: bool = False
+
+
+@dataclass
+class DropTriggerStmt:
+    name: str
+    table: str
+    if_exists: bool = False
+    cascade: bool = False
+
+
 Statement = Union[
     SelectStmt,
     InsertStmt,
@@ -318,4 +465,17 @@ Statement = Union[
     CreateViewStmt,
     DropViewStmt,
     TxStmt,
+    SavepointStmt,
+    CreateSchemaStmt,
+    DropSchemaStmt,
+    RoleStmt,
+    GrantStmt,
+    CreateSequenceStmt,
+    DropSequenceStmt,
+    AlterTableStmt,
+    SetStmt,
+    CreateFunctionStmt,
+    DropFunctionStmt,
+    CreateTriggerStmt,
+    DropTriggerStmt,
 ]

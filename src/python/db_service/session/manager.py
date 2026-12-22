@@ -13,13 +13,28 @@ class SessionManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, Session] = {}
 
-    def create(self, client_name: str | None) -> Session:
+    def create(
+        self,
+        client_name: str | None,
+        *,
+        current_user: str | None = None,
+        roles: list[str] | None = None,
+        principal: object | None = None,
+        authenticated: bool = False,
+    ) -> Session:
         with self._lock:
             while True:
                 session_id = "s_" + secrets.token_hex(16)
                 if session_id not in self._sessions:
                     break
-            session = Session(session_id=session_id, client_name=client_name)
+            session = Session(
+                session_id=session_id,
+                client_name=client_name,
+                current_user=current_user,
+                roles=list(roles or []),
+                principal=principal,
+                authenticated=authenticated,
+            )
             self._sessions[session_id] = session
             return session
 

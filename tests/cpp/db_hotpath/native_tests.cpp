@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -518,6 +520,7 @@ void test_engine_table_and_transactions() {
     auto engine = Engine::open(path);
     CHECK_TRUE(!engine->is_closed());
     CHECK_TRUE(!engine->in_transaction());
+    CHECK_TRUE(engine->recovery_status() == "clean");
     EXPECT_ERROR("DATA_DIR_IN_USE", Engine::open(path));
     EXPECT_ERROR("NO_ACTIVE_TRANSACTION", engine->commit());
     EXPECT_ERROR("NO_ACTIVE_TRANSACTION", engine->rollback());
@@ -795,8 +798,12 @@ void test_engine_open_errors_commit_failure_and_corruption() {
         static_cast<void>(table->insert(Row{IntValue{1}}));
         engine->commit();
 
-        const fs::path blocker = database / "hotpath.snapshot.tmp";
+        const fs::path wal = database / "hotpath.wal";
+        const fs::path wal_backup = database / "hotpath.wal.backup";
+        const fs::path blocker = database / "hotpath.wal";
         std::error_code error;
+        fs::rename(wal, wal_backup, error);
+        CHECK_TRUE(!error);
         fs::create_directory(blocker, error);
         CHECK_TRUE(!error);
         engine->begin();
@@ -808,9 +815,12 @@ void test_engine_open_errors_commit_failure_and_corruption() {
         engine->close();
         std::error_code ignored;
         fs::remove(blocker, ignored);
+        fs::rename(wal_backup, wal, ignored);
+        CHECK_TRUE(!ignored);
     }
 
     auto reopened = Engine::open(database_path);
+    CHECK_TRUE(reopened->recovery_status() == "recovered");
     CHECK_TRUE(reopened->list_table_ids() == std::vector<std::int64_t>{1});
     reopened->begin();
     auto table = reopened->open_table(
@@ -821,10 +831,10 @@ void test_engine_open_errors_commit_failure_and_corruption() {
     reopened->rollback();
     reopened->close();
 
-    const fs::path snapshot = database / "hotpath.snapshot";
+    const fs::path wal = database / "hotpath.wal";
     {
-        std::fstream stream(snapshot, std::ios::in | std::ios::out |
-                                          std::ios::binary);
+        std::fstream stream(wal, std::ios::in | std::ios::out |
+                                      std::ios::binary);
         CHECK_TRUE(stream.good());
         stream.seekg(-1, std::ios::end);
         char byte = 0;
@@ -837,6 +847,74 @@ void test_engine_open_errors_commit_failure_and_corruption() {
     }
     EXPECT_ERROR("INTERNAL_ERROR", Engine::open(database_path));
     EXPECT_ERROR("INTERNAL_ERROR", Engine::open(database_path));
+}
+
+void test_engine_encrypted_wal_and_key_errors() {
+    TempDir directory;
+    std::array<std::uint8_t, 32> raw_key{};
+    std::array<std::uint8_t, 32> raw_other{};
+    for (std::size_t i = 0; i < raw_key.size(); ++i) {
+        raw_key[i] = static_cast<std::uint8_t>(i);
+        raw_other[i] = static_cast<std::uint8_t>(255 - i);
+    }
+    const SecretKey key = SecretKey::from_bytes(raw_key.data());
+    const SecretKey other = SecretKey::from_bytes(raw_other.data());
+    const fs::path database = directory.path() / "encrypted";
+    const std::string path = path_utf8(database);
+
+    auto engine = Engine::open(path, &key);
+    CHECK_TRUE(engine->is_encrypted());
+    CHECK_TRUE(engine->recovery_status() == "clean");
+    engine->begin();
+    auto table = engine->create_table(
+        1, std::vector<TypeCode>{TypeCode::INT, TypeCode::TEXT});
+    static_cast<void>(table->insert(
+        Row{IntValue{1}, TextValue{"native-encrypted-secret-5c2e"}}));
+    engine->commit();
+    engine->close();
+    CHECK_TRUE(engine->is_encrypted());
+
+    EXPECT_ERROR("ENCRYPTION_REQUIRED", Engine::open(path));
+    EXPECT_ERROR("WRONG_ENCRYPTION_KEY", Engine::open(path, &other));
+    auto reopened = Engine::open(path, &key);
+    CHECK_TRUE(reopened->is_encrypted());
+    CHECK_TRUE(reopened->recovery_status() == "clean");
+    reopened->begin();
+    auto reopened_table = reopened->open_table(
+        1, std::vector<TypeCode>{TypeCode::INT, TypeCode::TEXT});
+    const auto rows = reopened_table->scan(std::nullopt, std::nullopt);
+    CHECK_TRUE(rows.size() == 1 &&
+               same_row(rows[0].second,
+                        Row{IntValue{1},
+                            TextValue{"native-encrypted-secret-5c2e"}}));
+    reopened->rollback();
+    reopened->close();
+
+    const fs::path plain = directory.path() / "plain";
+    const std::string plain_path = path_utf8(plain);
+    auto plain_engine = Engine::open(plain_path);
+    CHECK_TRUE(!plain_engine->is_encrypted());
+    plain_engine->close();
+    EXPECT_ERROR("ENCRYPTION_STATE_MISMATCH", Engine::open(plain_path, &key));
+
+    const fs::path wal = database / "hotpath.wal";
+    std::vector<char> bytes;
+    {
+        std::ifstream input(wal, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(input),
+                     std::istreambuf_iterator<char>());
+    }
+    CHECK_TRUE(!bytes.empty());
+    const std::string marker = "native-encrypted-secret-5c2e";
+    CHECK_TRUE(std::search(bytes.begin(), bytes.end(), marker.begin(),
+                           marker.end()) == bytes.end());
+    bytes.back() = static_cast<char>(bytes.back() ^ 0x5A);
+    {
+        std::ofstream output(wal, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    EXPECT_ERROR("WRONG_ENCRYPTION_KEY", Engine::open(path, &key));
+    EXPECT_ERROR("WRONG_ENCRYPTION_KEY", Engine::open(path, &key));
 }
 
 }  // namespace
@@ -857,6 +935,8 @@ int main() {
          &test_engine_indexes_and_unique_persistence},
         {"engine open errors and storage failures",
          &test_engine_open_errors_commit_failure_and_corruption},
+        {"engine encrypted WAL and key errors",
+         &test_engine_encrypted_wal_and_key_errors},
     };
     int failed = 0;
     for (const auto& [name, function] : tests) {

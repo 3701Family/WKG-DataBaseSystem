@@ -7,10 +7,12 @@
 
 #include "core/errors.hpp"
 #include "storage/snapshot.hpp"
+#include "storage/wal.hpp"
 
 namespace db_hotpath {
 
-std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory) {
+std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory,
+                                     const SecretKey* encryption_key) {
     if (utf8_directory.empty()) {
         fail("INVALID_ARGUMENT", "data_dir must not be empty");
     }
@@ -45,12 +47,82 @@ std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory) {
         const std::filesystem::path directory = error ? requested : absolute;
         error.clear();
 
+        bool had_entries_before_lock = false;
+        {
+            std::error_code scan_error;
+            std::filesystem::directory_iterator iterator(requested,
+                                                          scan_error);
+            if (scan_error) {
+                fail("IO_ERROR",
+                     "cannot inspect data directory: " + scan_error.message());
+            }
+            const std::filesystem::directory_iterator end;
+            if (iterator != end) {
+                had_entries_before_lock = true;
+            }
+        }
+
         acquired_lock = DirectoryLock::acquire(directory);
         engine = std::shared_ptr<Engine>(new Engine());
         engine->directory = directory;
         engine->lock =
             std::make_unique<DirectoryLock>(std::move(acquired_lock));
-        load_snapshot(*engine);
+
+        const bool marker_exists = encryption_marker_exists(directory);
+        std::error_code inspect_error;
+        const bool snapshot_exists =
+            std::filesystem::exists(directory / "hotpath.snapshot",
+                                    inspect_error);
+        if (inspect_error) {
+            fail("IO_ERROR", "cannot inspect data directory");
+        }
+        const bool wal_exists =
+            std::filesystem::exists(directory / "hotpath.wal", inspect_error);
+        if (inspect_error) {
+            fail("IO_ERROR", "cannot inspect data directory");
+        }
+        if (encryption_key != nullptr) {
+            if (marker_exists) {
+                if (!verify_encryption_marker(directory, *encryption_key)) {
+                    fail("WRONG_ENCRYPTION_KEY",
+                         "encryption key verification failed");
+                }
+                engine->encryption_key_.emplace();
+                engine->encryption_key_->copy_from(*encryption_key);
+                engine->encrypted_ = true;
+            } else if (had_entries_before_lock || snapshot_exists ||
+                       wal_exists) {
+                fail("ENCRYPTION_STATE_MISMATCH",
+                     "cannot enable encryption on an existing plaintext "
+                     "directory");
+            } else {
+                create_encryption_marker(directory, *encryption_key);
+                engine->encryption_key_.emplace();
+                engine->encryption_key_->copy_from(*encryption_key);
+                engine->encrypted_ = true;
+            }
+        } else if (marker_exists) {
+            fail("ENCRYPTION_REQUIRED",
+                 "an encryption key is required for this data directory");
+        }
+
+        const SecretKey* active_key =
+            engine->encrypted_ ? &*engine->encryption_key_ : nullptr;
+        const WalRecovery recovered = scan_wal(directory, active_key);
+        if (recovered.last_state.has_value()) {
+            deserialize_state(*recovered.last_state, *engine);
+        } else if (engine->encrypted_) {
+            if (snapshot_exists) {
+                fail("INTERNAL_ERROR",
+                     "encrypted storage contains unexpected plaintext data");
+            }
+        } else {
+            load_snapshot(*engine);
+        }
+        engine->recovery_status_ = recovered.recovery_status;
+        engine->wal_next_sequence_ = recovered.next_sequence;
+        engine->wal_last_record_clean_ = recovered.last_record_clean;
+        finalize_wal(directory, recovered);
         return engine;
     } catch (const HotpathError&) {
         if (engine) {
@@ -109,6 +181,14 @@ void Engine::begin() {
     active_tx_ = true;
 }
 
+void Engine::persist_current_state() {
+    const std::vector<std::uint8_t> payload = serialize_state(*this);
+    const SecretKey* key = encrypted_ ? &*encryption_key_ : nullptr;
+    append_wal_state(directory, wal_next_sequence_, payload, key);
+    ++wal_next_sequence_;
+    wal_last_record_clean_ = false;
+}
+
 void Engine::commit() {
     ensure_open();
     if (!active_tx_) {
@@ -120,7 +200,7 @@ void Engine::commit() {
         return;
     }
     try {
-        write_snapshot(*this);
+        persist_current_state();
     } catch (const HotpathError& exception) {
         const std::string code = exception.code();
         const std::string message = exception.message();
@@ -128,7 +208,7 @@ void Engine::commit() {
         throw HotpathError(code, "commit failed: " + message);
     } catch (const std::bad_alloc&) {
         shutdown_noexcept();
-        fail("RESOURCE_EXHAUSTED", "commit failed: memory allocation error");
+        fail("INTERNAL_ERROR", "commit failed: memory allocation error");
     } catch (const std::exception& exception) {
         const std::string message = exception.what();
         shutdown_noexcept();
@@ -202,7 +282,7 @@ void Engine::rollback_pending() {
         }
         undo.clear();
         if (rid_highwater_dirty_) {
-            write_snapshot(*this);
+            persist_current_state();
             rid_highwater_dirty_ = false;
         }
         active_tx_ = false;
@@ -236,10 +316,33 @@ void Engine::close() {
     if (closed_) {
         return;
     }
-    if (active_tx_) {
-        // rollback_pending terminal-closes on failure; let that error reach
-        // Python while keeping close() itself safe to call again.
-        rollback_pending();
+    try {
+        if (active_tx_) {
+            // rollback_pending terminal-closes on failure; let that error
+            // reach Python while keeping close() itself safe to call again.
+            rollback_pending();
+        }
+        if (!wal_last_record_clean_) {
+            const SecretKey* key = encrypted_ ? &*encryption_key_ : nullptr;
+            append_wal_clean(directory, wal_next_sequence_, key);
+            ++wal_next_sequence_;
+            wal_last_record_clean_ = true;
+        }
+    } catch (const HotpathError& exception) {
+        const std::string code = exception.code();
+        const std::string message = exception.message();
+        shutdown_noexcept();
+        throw HotpathError(code, message);
+    } catch (const std::bad_alloc&) {
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "close failed: memory allocation error");
+    } catch (const std::exception& exception) {
+        const std::string message = exception.what();
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "close failed: " + message);
+    } catch (...) {
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "close failed with an unknown error");
     }
     shutdown_noexcept();
 }
@@ -251,6 +354,10 @@ void Engine::shutdown_noexcept() noexcept {
     undo.clear();
     tables.clear();
     indexes.clear();
+    if (encryption_key_.has_value()) {
+        encryption_key_->clear();
+        encryption_key_.reset();
+    }
     if (lock) {
         lock->release();
     }
