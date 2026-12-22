@@ -518,6 +518,7 @@ void test_engine_table_and_transactions() {
     auto engine = Engine::open(path);
     CHECK_TRUE(!engine->is_closed());
     CHECK_TRUE(!engine->in_transaction());
+    CHECK_TRUE(engine->recovery_status() == "clean");
     EXPECT_ERROR("DATA_DIR_IN_USE", Engine::open(path));
     EXPECT_ERROR("NO_ACTIVE_TRANSACTION", engine->commit());
     EXPECT_ERROR("NO_ACTIVE_TRANSACTION", engine->rollback());
@@ -795,8 +796,12 @@ void test_engine_open_errors_commit_failure_and_corruption() {
         static_cast<void>(table->insert(Row{IntValue{1}}));
         engine->commit();
 
-        const fs::path blocker = database / "hotpath.snapshot.tmp";
+        const fs::path wal = database / "hotpath.wal";
+        const fs::path wal_backup = database / "hotpath.wal.backup";
+        const fs::path blocker = database / "hotpath.wal";
         std::error_code error;
+        fs::rename(wal, wal_backup, error);
+        CHECK_TRUE(!error);
         fs::create_directory(blocker, error);
         CHECK_TRUE(!error);
         engine->begin();
@@ -808,9 +813,12 @@ void test_engine_open_errors_commit_failure_and_corruption() {
         engine->close();
         std::error_code ignored;
         fs::remove(blocker, ignored);
+        fs::rename(wal_backup, wal, ignored);
+        CHECK_TRUE(!ignored);
     }
 
     auto reopened = Engine::open(database_path);
+    CHECK_TRUE(reopened->recovery_status() == "recovered");
     CHECK_TRUE(reopened->list_table_ids() == std::vector<std::int64_t>{1});
     reopened->begin();
     auto table = reopened->open_table(
@@ -821,10 +829,10 @@ void test_engine_open_errors_commit_failure_and_corruption() {
     reopened->rollback();
     reopened->close();
 
-    const fs::path snapshot = database / "hotpath.snapshot";
+    const fs::path wal = database / "hotpath.wal";
     {
-        std::fstream stream(snapshot, std::ios::in | std::ios::out |
-                                          std::ios::binary);
+        std::fstream stream(wal, std::ios::in | std::ios::out |
+                                      std::ios::binary);
         CHECK_TRUE(stream.good());
         stream.seekg(-1, std::ios::end);
         char byte = 0;

@@ -438,7 +438,7 @@ def test_deep_tree_split_merge_and_range_after_deletions(db_dir):
     reopened.close()
 
 
-def test_index_snapshot_corruption_reports_internal_error(db_dir):
+def test_index_wal_corruption_reports_internal_error(db_dir):
     engine = Engine.open(db_dir)
     engine.begin()
     index = engine.create_index(1, ["INT"])
@@ -447,10 +447,10 @@ def test_index_snapshot_corruption_reports_internal_error(db_dir):
     engine.close()
 
     from pathlib import Path
-    snapshot = Path(db_dir) / "hotpath.snapshot"
-    raw = bytearray(snapshot.read_bytes())
+    wal = Path(db_dir) / "hotpath.wal"
+    raw = bytearray(wal.read_bytes())
     raw[-1] ^= 0xFF
-    snapshot.write_bytes(raw)
+    wal.write_bytes(raw)
     with pytest.raises(HotpathError) as caught:
         Engine.open(db_dir)
     assert caught.value.code == "INTERNAL_ERROR"
