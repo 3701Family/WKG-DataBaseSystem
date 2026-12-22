@@ -696,3 +696,177 @@ def test_client_disconnect_does_not_invalidate_session_or_service(environment):
     assert status == 200 and health["status"] == "ok"
     status, _, result = client.execute(sid, "SELECT id FROM disc")
     assert status == 200 and result["rows"] == [[1]]
+
+
+def test_acceptance_parameter_types_and_nulls_over_http(environment):
+    _, client, _ = environment
+    sid = client.create_session()
+    status, _, body = client.execute(
+        sid,
+        "CREATE TABLE typed (id INT PRIMARY KEY, flag BOOL, big BIGINT, amount NUMERIC(10,2), "
+        "txt TEXT, d DATE, ts TIMESTAMP WITH TIME ZONE, "
+        "ntz TIMESTAMP WITHOUT TIME ZONE, raw BYTEA)",
+    )
+    assert status == 200
+    status, _, body = client.execute(
+        sid,
+        "INSERT INTO typed VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *",
+        [
+            1,
+            True,
+            9_007_199_254_740_992,
+            "95.50",
+            "张三",
+            "2026-12-22",
+            "2026-12-22T11:42:27.123456+08:00",
+            "2026-12-22T11:42:27.123456",
+            "AQID",
+        ],
+    )
+    assert status == 200
+    assert [column["type_code"] for column in body["columns"]] == [
+        "INT",
+        "BOOL",
+        "INT",
+        "DECIMAL",
+        "TEXT",
+        "DATE",
+        "TIMESTAMP",
+        "TIMESTAMP_NTZ",
+        "BYTES",
+    ]
+    assert body["rows"] == [
+        [
+            1,
+            True,
+            "9007199254740992",
+            "95.50",
+            "张三",
+            "2026-12-22",
+            "2026-12-22T03:42:27.123456Z",
+            "2026-12-22T11:42:27.123456",
+            "AQID",
+        ]
+    ]
+    status, _, body = client.execute(
+        sid, "SELECT $1::TEXT AS a, $2::INT AS b", [None, None]
+    )
+    assert status == 200 and body["rows"] == [[None, None]]
+    status, _, body = client.execute(sid, "SELECT $1::INT AS v", ["42"])
+    assert status == 200 and body["rows"] == [[42]]
+    for sql, params, sqlstate in (
+        ("SELECT $1::INT", [9_223_372_036_854_775_808], "22003"),
+        ("SELECT $1::NUMERIC", [95.5], "42804"),
+        ("SELECT $1::BYTEA", ["not-base64!"], "22P02"),
+        ("SELECT $1::DATE", ["2026-02-30"], "22008"),
+        ("SELECT $1::TIMESTAMPTZ", ["2026-12-22T11:42:27"], "22007"),
+    ):
+        status, _, body = client.execute(sid, sql, params)
+        assert status == 400, (sql, body)
+        assert body["error"]["code"] == "SQL_ERROR"
+        assert body["error"]["sqlstate"] == sqlstate
+
+
+def test_acceptance_default_max_rows_truncation_and_script_edges(db_dir):
+    service, client = start_service(
+        db_dir, max_request_bytes=4096, max_rows=10, default_max_rows=3
+    )
+    try:
+        sid = client.create_session()
+        status, _, body = client.script(
+            sid,
+            "CREATE TABLE rows4 (id INT PRIMARY KEY);"
+            "INSERT INTO rows4 VALUES (1),(2),(3),(4);",
+            max_rows=1,
+        )
+        assert status == 200 and body["results"][1]["affected_rows"] == 4
+        status, _, body = client.execute(sid, "SELECT id FROM rows4 ORDER BY id")
+        assert status == 200
+        assert body["rows"] == [[1], [2], [3]] and body["truncated"] is True
+        status, _, body = client.execute(
+            sid, "SELECT id FROM rows4 ORDER BY id", max_rows=4
+        )
+        assert body["rows"] == [[1], [2], [3], [4]] and body["truncated"] is False
+        status, _, body = client.execute(
+            sid, "SELECT id FROM rows4 ORDER BY id", max_rows=0
+        )
+        assert body["rows"] == [] and body["truncated"] is True
+        status, _, body = client.execute(
+            sid, "SELECT id FROM rows4 ORDER BY id", max_rows=11
+        )
+        assert status == 400 and body["error"]["code"] == "INVALID_REQUEST"
+        status, _, body = client.execute(
+            sid,
+            "INSERT INTO rows4 VALUES (5),(6),(7) RETURNING id",
+            max_rows=1,
+        )
+        assert status == 200
+        assert body["rows"] == [[5]]
+        assert body["affected_rows"] == 3 and body["truncated"] is True
+
+        # Empty semicolons/comments do not count towards statement_index.
+        status, _, body = client.script(
+            sid,
+            "; ; INSERT INTO rows4 VALUES (8);;;"
+            "INSERT INTO rows4 VALUES (8); -- duplicate above\n"
+            "INSERT INTO rows4 VALUES (9);",
+        )
+        assert status == 400
+        assert body["error"]["sqlstate"] == "23505"
+        assert body["error"]["statement_index"] == 1
+        assert body["error"]["tx_state"] == "none"
+        status, _, body = client.execute(sid, "SELECT count(*) FROM rows4")
+        assert body["rows"] == [[8]]
+        status, _, body = client.execute(sid, '; ; SELECT 1 AS "c$1" ;;')
+        assert status == 200
+        assert body["columns"][0]["name"] == "c$1" and body["rows"] == [[1]]
+        status, _, body = client.script(sid, "-- $1 is only a comment\nSELECT '$2' AS s")
+        assert status == 200 and body["results"][0]["rows"] == [["$2"]]
+    finally:
+        service.stop()
+
+
+def test_acceptance_rollback_and_session_loss_survive_restart(db_dir):
+    service, client = start_service(db_dir)
+    try:
+        sid = client.create_session()
+        client.execute(sid, "CREATE TABLE persist (id INT PRIMARY KEY)")
+        client.execute(sid, "START TRANSACTION")
+        status, _, body = client.execute(sid, "INSERT INTO persist VALUES (1)")
+        assert body["tx_state"] == "active"
+        status, _, body = client.execute(sid, "ROLLBACK")
+        assert body["tx_state"] == "none"
+        status, _, body = client.execute(sid, "SELECT count(*) FROM persist")
+        assert body["rows"] == [[0]]
+        client.execute(sid, "INSERT INTO persist VALUES (2)")
+    finally:
+        service.stop()
+    service2, client2 = start_service(db_dir)
+    try:
+        status, _, body = client2.execute(sid, "SELECT 1")
+        assert status == 404 and body["error"]["code"] == "SESSION_NOT_FOUND"
+        sid2 = client2.create_session()
+        status, _, body = client2.execute(sid2, "SELECT id FROM persist")
+        assert body["rows"] == [[2]]
+    finally:
+        service2.stop()
+
+
+def test_native_engine_terminal_close_invalidates_everyone(environment):
+    service, client, _ = environment
+    sid = client.create_session()
+    other = client.create_session()
+    # Simulate the native Engine entering its terminal closed state directly.
+    service.gateway._engine.close()
+    status, _, body = client.execute(sid, "SELECT 1")
+    assert status == 500
+    assert body["error"]["code"] == "INTERNAL_ERROR"
+    assert body["error"]["tx_state"] is None
+    assert body["error"]["sqlstate"] is None
+    status, _, body = client.json("GET", "/api/v1/health")
+    assert status == 503 and body["error"]["code"] == "SERVICE_UNAVAILABLE"
+    for session in (sid, other):
+        status, _, body = client.execute(session, "SELECT 1")
+        assert status == 404 and body["error"]["code"] == "SESSION_NOT_FOUND"
+    status, _, body = client.json("POST", "/api/v1/sessions", {})
+    assert status == 503 and body["error"]["code"] == "SERVICE_UNAVAILABLE"
