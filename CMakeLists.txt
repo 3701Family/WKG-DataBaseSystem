@@ -10,20 +10,20 @@ find_package(Python 3.9 COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 
 pybind11_add_module(db_hotpath MODULE
-    src/index/bplus_tree.cpp
-    src/python/module.cpp
-    src/core/types.cpp
-    src/python/index_bindings.cpp
-    src/python/python_convert.cpp
-    src/python/storage_bindings.cpp
-    src/sorting/sort.cpp
-    src/storage/engine.cpp
-    src/storage/index_store.cpp
-    src/storage/snapshot.cpp
-    src/storage/table.cpp
+    src/cpp/bindings/index_bindings.cpp
+    src/cpp/bindings/module.cpp
+    src/cpp/bindings/python_convert.cpp
+    src/cpp/bindings/storage_bindings.cpp
+    src/cpp/core/types.cpp
+    src/cpp/index/bplus_tree.cpp
+    src/cpp/sorting/sort.cpp
+    src/cpp/storage/engine.cpp
+    src/cpp/storage/index_store.cpp
+    src/cpp/storage/snapshot.cpp
+    src/cpp/storage/table.cpp
 )
 
-target_include_directories(db_hotpath PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(db_hotpath PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/cpp")
 target_compile_features(db_hotpath PRIVATE cxx_std_20)
 target_compile_definitions(db_hotpath PRIVATE
     DB_HOTPATH_ENGINE_VERSION="1.0.0"
