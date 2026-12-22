@@ -18,7 +18,9 @@ Python 侧负责。
 
 ```text
 src/
-  python/      Python 数据库系统主体（服务、SQL、数据字典、事务等）
+  python/
+    db_service/  Python 数据库服务主体（HTTP、会话、SQL、字典、事务、执行器）
+    db_cli/     独立 HTTP 命令行客户端
   cpp/         C++ 热路径扩展 db_hotpath，仅实现底层存储与算法
     core/
     sorting/
@@ -28,6 +30,8 @@ src/
 tests/
   python/
     db_hotpath/  Python 侧 db_hotpath 接口契约、边界与对拍测试
+    db_service/  Python 数据库服务单元测试与端到端协议测试
+    db_cli/      命令行客户端输入、格式化与交互集成测试
   cpp/
     db_hotpath/  C++ 原生测试（CTest）
 docs/          接口设计与通讯协议
@@ -50,7 +54,8 @@ $env:PYTHONPATH = "$PWD\src\python;$(Resolve-Path ..\.build-hotpath\Release)"
 python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg
 ```
 
-默认端口为 `12224`，接口根路径为 `/api/v1`，资源上限可通过
+默认端口为 `12224`，接口根路径为 `/api/v1`。源码方式未传入 `--data-dir` 时，
+默认使用当前工作目录下的 `data/`。资源上限可通过
 `--max-request-bytes`、`--max-rows`、`--default-max-rows` 配置，实际生效值以
 `GET /api/v1/health` 返回的 `limits` 为准。数据目录应放在仓库外的持久位置。
 
@@ -83,6 +88,17 @@ build/
 打包后的 server 在未指定 `--data-dir` 时默认使用
 `%LOCALAPPDATA%\WKG-DataBaseSystem\data`，不会把可变数据写进程序目录或临时解包
 目录；CLI 默认连接 `127.0.0.1:12224`，也可用 `--host`、`--port` 指定地址。
+
+## 安全说明
+
+当前 v1 是明文实现，尚未提供任何加密能力：
+
+- HTTP/JSON 连接为明文，没有 TLS；
+- `hotpath.snapshot` 等本地存储文件不加密，数据字典也是 Engine 内的明文 JSON 行；
+- 没有用户名/口令、令牌或 GRANT/REVOKE 权限控制，`session_id` 只是随机会话标识。
+
+因此服务只应部署在本机或受保护的可信网络内；敏感环境需要自行使用系统级磁盘加密、
+HTTPS 反向代理和网络隔离。落盘加密与账号权限属于尚未实现的新增需求。
 
 ## C++ 热路径扩展（db_hotpath）
 
