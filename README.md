@@ -1,33 +1,44 @@
 # WKG-DataBaseSystem
 
-一个普通的数据库系统。本仓库的 `db_hotpath` 扩展（API v1）提供 C++ 热路径：
-带类型行存储、B+ 树复合键索引和原生多键排序。接口契约见
-[`docs/Python-Cpp_InterfaceDesign.md`](docs/Python-Cpp_InterfaceDesign.md) 与
-[`docs/interface/db_hotpath.pyi`](docs/interface/db_hotpath.pyi)。
+一个普通的数据库系统。WKG-DataBaseSystem 是一个 **Python 数据库系统**：对外
+服务与协议、会话、SQL 解析/绑定/计划/执行、数据字典、事务流程和结果编码都由
+Python 侧负责。
 
-## 源码结构
+`db_hotpath` 是本项目使用的 C++ 原生扩展（API v1），只承担性能敏感的底层
+存储与算法：带类型行存储、B+ 树复合键索引和原生多键排序。C++ 不解析 SQL，
+不管理表名、数据字典、会话或业务规则。
+
+相关文档：
+
+- [Python—C++ 接口设计](docs/Python-Cpp_InterfaceDesign.md)
+- [db_hotpath 类型存根](docs/interface/db_hotpath.pyi)
+- [HTTP-JSON 通讯协议](docs/Communication-Protocol.md)
+
+## 项目结构
 
 ```text
-CMakeLists.txt
 src/
-  cpp/
-    core/       错误类型、八种标量、精确 DECIMAL 与日期时间比较
-    sorting/    原生多键稳定排序及小堆 top-N
-    index/      B+ 树节点、分裂/借位/合并、范围与前缀查询
-    storage/    Engine 事务、目录锁、原子快照、TableStore、索引状态
-    bindings/   pybind11 绑定、Python 值与错误转换（C++）
-  python/       Python 数据库框架代码（当前为预留目录）
+  python/      Python 数据库系统主体（服务、SQL、数据字典、事务等）
+  cpp/         C++ 热路径扩展 db_hotpath，仅实现底层存储与算法
+    core/
+    sorting/
+    index/
+    storage/
+    bindings/
 tests/
-  cpp/          C++ 原生测试（当前为预留目录）
-  python/       pytest 契约、边界与随机对拍测试
+  python/      Python 测试（接口契约、集成、边界）
+  cpp/         原生 C++ 测试
+docs/          接口设计与通讯协议
+CMakeLists.txt  仅用于构建 C++ 热路径扩展
 ```
 
 构建目录应放在仓库外（例如 `../.build-hotpath`），不要把生成文件写入源码目录。
 
-## 构建
+## C++ 热路径扩展（db_hotpath）
 
-依赖：支持 C++20 的 MSVC、CMake、Python 3.9+（含开发头）以及 vcpkg 安装的
-pybind11。以当前机器为例：
+以下内容只涉及 `db_hotpath` 原生扩展的开发，不是整个 Python 数据库系统的启动
+或安装入口。扩展构建依赖支持 C++20 的 MSVC、CMake、Python 3.9+（含开发头）
+以及 vcpkg 安装的 pybind11。以当前机器为例：
 
 ```powershell
 cmake -S . -B ../.build-hotpath -G "Visual Studio 18 2026" -A x64 `
@@ -36,7 +47,7 @@ cmake -S . -B ../.build-hotpath -G "Visual Studio 18 2026" -A x64 `
 cmake --build ../.build-hotpath --config Release --parallel
 ```
 
-## 测试
+`tests/python` 中已有 `db_hotpath` 的 Python 绑定契约测试，可这样运行：
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path ../.build-hotpath/Release)
@@ -44,5 +55,4 @@ python -m pytest tests/python -q
 ```
 
 测试默认使用系统临时目录；可用环境变量 `DB_HOTPATH_TEST_ROOT` 指定测试数据库
-目录的父目录。C++ 源码位于 `src/cpp`、Python 源码位于 `src/python`，测试按语言
-分别位于 `tests/cpp`、`tests/python`；构建产物和 pytest 缓存不提交。
+目录的父目录。构建产物和 pytest 缓存不提交。
