@@ -43,6 +43,19 @@ def principal_for(catalog: Catalog, username: str) -> Principal | None:
     return Principal(name=username, roles=roles, superuser=superuser)
 
 
+def principal_for_role(catalog: Catalog, role_name: str) -> Principal | None:
+    role = catalog.roles.get(role_name)
+    if role is None:
+        return None
+    roles = effective_roles(catalog, role_name)
+    superuser = any(
+        catalog.roles[name].superuser
+        for name in roles
+        if name in catalog.roles
+    )
+    return Principal(name=role_name, roles=roles, superuser=superuser)
+
+
 def authenticate(catalog: Catalog, username: str, password: str) -> Principal | None:
     role = catalog.roles.get(username)
     if role is None or not role.can_login or role.disabled:

@@ -168,6 +168,7 @@ class SelectStmt:
     limit: Any | None = None
     offset: Any | None = None
     distinct: bool = False
+    for_update: bool = False
 
 
 # ---------------------------------------------------------------------------

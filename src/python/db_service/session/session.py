@@ -25,6 +25,7 @@ class Session:
     savepoints: list[Any] = field(default_factory=list)
     currvals: dict[str, int] = field(default_factory=dict)
     authenticated: bool = False
+    active_role: str | None = None
 
     @property
     def tx_state_value(self) -> str:

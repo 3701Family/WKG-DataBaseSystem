@@ -7,7 +7,7 @@ from typing import Any
 from db_service.common.errors import AppError, ProtocolError
 from db_service.dispatch.dispatcher import Dispatcher
 from db_service.protocol import codes, schemas
-from db_service.security.privileges import authenticate, principal_for
+from db_service.security.privileges import authenticate, principal_for, principal_for_role
 from db_service.session.tx_state import TxState
 
 
@@ -76,7 +76,18 @@ class DispatcherV2(Dispatcher):
                 tx_state=None,
             )
         session.principal = refreshed
-        session.roles = sorted(refreshed.roles)
+        if session.active_role is not None:
+            role_principal = principal_for_role(self.service.catalog, session.active_role)
+            if role_principal is None:
+                self._discard_invalid_session(session)
+                raise AppError(
+                    code=codes.SESSION_NOT_FOUND,
+                    message="Session not found",
+                    http_status=404,
+                    tx_state=None,
+                )
+            session.principal = role_principal
+        session.roles = sorted(session.principal.roles)
         return session, reason
 
     def _discard_invalid_session(self, session: Any) -> None:

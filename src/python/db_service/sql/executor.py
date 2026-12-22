@@ -229,6 +229,11 @@ class SqlExecutor:
     def _execute_select(
         self, select: BoundSelect, outer_env: EvalEnv | None = None
     ) -> list[tuple]:
+        if getattr(select, "for_update", False) and self.context is not None and self.context.read_only:
+            raise SqlError(
+                sql_errors.READ_ONLY_SQL_TRANSACTION,
+                "cannot use FOR UPDATE in a read-only transaction",
+            )
         self.planner.plan(select)
         rows = self._eval_from(select.source, outer_env)
         if select.where is not None:
@@ -388,6 +393,42 @@ class SqlExecutor:
                             matched = True
                     if not matched:
                         result.append(left + tuple([None] * right_width))
+                return result
+            if source.kind == "right":
+                left_width = self._plan_width(source.left)
+                result = []
+                for right in right_rows:
+                    matched = False
+                    for left in left_rows:
+                        combined = left + right
+                        if source.condition is None or self._eval(
+                            source.condition, EvalEnv(combined, outer_env)
+                        ) is True:
+                            result.append(combined)
+                            matched = True
+                    if not matched:
+                        result.append(tuple([None] * left_width) + right)
+                return result
+            if source.kind == "full":
+                left_width = self._plan_width(source.left)
+                right_width = self._plan_width(source.right)
+                result = []
+                matched_rights: set[int] = set()
+                for left in left_rows:
+                    matched = False
+                    for right_index, right in enumerate(right_rows):
+                        combined = left + right
+                        if source.condition is None or self._eval(
+                            source.condition, EvalEnv(combined, outer_env)
+                        ) is True:
+                            result.append(combined)
+                            matched = True
+                            matched_rights.add(right_index)
+                    if not matched:
+                        result.append(left + tuple([None] * right_width))
+                for right_index, right in enumerate(right_rows):
+                    if right_index not in matched_rights:
+                        result.append(tuple([None] * left_width) + right)
                 return result
         raise RuntimeError(f"unknown FROM plan {type(source).__name__}")
 
