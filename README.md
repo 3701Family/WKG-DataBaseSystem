@@ -26,11 +26,16 @@ src/
     storage/
     bindings/
 tests/
-  python/      Python 测试（接口契约、集成、边界）
-  cpp/         原生 C++ 测试
+  python/
+    db_hotpath/  Python 侧 db_hotpath 接口契约、边界与对拍测试
+  cpp/
+    db_hotpath/  C++ 原生测试预留
 docs/          接口设计与通讯协议
 CMakeLists.txt  仅用于构建 C++ 热路径扩展
 ```
+
+测试按“语言 → 模块”划分。其他 Python 侧模块的测试放在各自的
+`tests/python/<module>/` 下，不与 `db_hotpath` 混放。
 
 构建目录应放在仓库外（例如 `../.build-hotpath`），不要把生成文件写入源码目录。
 
@@ -47,12 +52,14 @@ cmake -S . -B ../.build-hotpath -G "Visual Studio 18 2026" -A x64 `
 cmake --build ../.build-hotpath --config Release --parallel
 ```
 
-`tests/python` 中已有 `db_hotpath` 的 Python 绑定契约测试，可这样运行：
+当前 `db_hotpath` 的 Python 绑定契约测试位于 `tests/python/db_hotpath`，可这样运行：
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path ../.build-hotpath/Release)
-python -m pytest tests/python -q
+python -m pytest tests/python/db_hotpath -q
 ```
+
+运行全部 Python 测试时使用 `python -m pytest tests/python -q`。
 
 测试默认使用系统临时目录；可用环境变量 `DB_HOTPATH_TEST_ROOT` 指定测试数据库
 目录的父目录。构建产物和 pytest 缓存不提交。
