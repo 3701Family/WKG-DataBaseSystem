@@ -522,6 +522,22 @@ def test_v2_function_overloads_by_argument_type(v2):
     assert status == 400 and error["error"]["sqlstate"] == "42883"
 
 
+def test_v2_grant_execute_on_function(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(
+        admin, "CREATE FUNCTION grant_fn(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + 2'"
+    )[0] == 200
+    assert client.execute(admin, "CREATE ROLE exec_role")[0] == 200
+    assert client.execute(admin, "CREATE USER eve PASSWORD 'eve-pw'")[0] == 200
+    assert client.execute(admin, "GRANT exec_role TO eve")[0] == 200
+    status, error = client.execute(admin, "GRANT EXECUTE ON FUNCTION grant_fn TO exec_role")
+    assert status == 200, error
+    eve = client.login("eve", "eve-pw")[1]["session_id"]
+    status, result = client.execute(eve, "SELECT grant_fn(3)")
+    assert status == 200 and result["rows"] == [[5]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]
