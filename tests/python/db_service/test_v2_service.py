@@ -400,3 +400,15 @@ def test_v2_alter_table_add_constraints(v2):
         assert status == 200, (sql, error)
     assert client.execute(admin, "DELETE FROM ac_parent WHERE id = 3")[0] == 200
     assert client.execute(admin, "SELECT a FROM ac")[1]["rows"] == []
+
+
+def test_v2_alter_column_type_casts_existing_rows(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE att (id INT PRIMARY KEY, v TEXT)")[0] == 200
+    assert client.execute(admin, "INSERT INTO att VALUES (1, '42')")[0] == 200
+    status, error = client.execute(admin, "ALTER TABLE att ALTER COLUMN v TYPE INT")
+    assert status == 200, error
+    status, result = client.execute(admin, "SELECT v FROM att")
+    assert status == 200 and result["rows"] == [[42]]
+    assert result["columns"][0]["type_code"] == "INT"
