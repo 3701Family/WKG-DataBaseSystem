@@ -422,6 +422,25 @@ def test_v2_trigger_while_loop(v2):
     assert client.execute(admin, "SELECT v FROM trg_while")[1]["rows"] == [[15]]
 
 
+def test_v2_trigger_for_range_loop(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE trg_for (id INT, v INT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION trg_for_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'DECLARE s INT := 0; BEGIN FOR i IN 1..5 LOOP s := s + i; END LOOP; NEW.v := s; RETURN NEW; END'",
+    )
+    assert status == 200, error
+    assert client.execute(
+        admin,
+        "CREATE TRIGGER trg_for_tr BEFORE INSERT ON trg_for FOR EACH ROW EXECUTE FUNCTION trg_for_fn()",
+    )[0] == 200
+    status, error = client.execute(admin, "INSERT INTO trg_for VALUES (1, 0)")
+    assert status == 200, error
+    assert client.execute(admin, "SELECT v FROM trg_for")[1]["rows"] == [[15]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]
