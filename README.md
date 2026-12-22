@@ -15,6 +15,7 @@ Python 侧负责。
 - [HTTP-JSON 通讯协议](docs/Communication-Protocol.md)
 - [HTTP-JSON 通讯协议 v2.0](docs/Communication-Protocol-v2.md)
 - [Python—C++ 接口设计 v2.0](docs/Python-Cpp_InterfaceDesign-v2.md)
+- [Python 端服务架构 v2.0（含 WAL/断电保护与恢复要求）](docs/Python-Service-Architecture-v2.md)
 
 ## 项目结构
 

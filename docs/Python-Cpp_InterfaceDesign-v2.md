@@ -2,20 +2,23 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v2.0（框架 v2.0 完整契约） |
+| 文档版本 | v2.0（按 2026-12-22 修订框架重规划；WAL/断电保护为强制项） |
 | 编写日期 | 2026-12-22 |
 | 定位 | 框架 v2.0 的 Python 端与 C++ `db_hotpath` 扩展边界；实现前冻结 |
 | 基线契约 | [Python-Cpp_InterfaceDesign.md](Python-Cpp_InterfaceDesign.md) v3.3（API v1 历史基线） |
+| 框架依据 | [Python-Service-Architecture-v2.md](Python-Service-Architecture-v2.md) |
 | 配套协议 | [Communication-Protocol-v2.md](Communication-Protocol-v2.md) |
-| 扩展模块 | `db_hotpath` API v1（强制基线）；API v2（可选存储透明加密扩展） |
+| 扩展模块 | `db_hotpath` API v1（历史存储基线）；API v2（v2.0 服务必需：WAL/fsync/REDO-UNDO/恢复状态；可选存储加密） |
 
-本文是框架 v2.0 的完整 Python—C++ 契约，包含必须继续实现的 API v1 基线、v2 的可选加密扩展以及
-Python 侧新增功能的边界结论。与历史文档冲突时以本文为准。
+本文是框架 v2.0 的完整 Python—C++ 契约，包含必须继续实现的 API v1 存储接口基线、v2 强制要求的
+WAL/fsync/崩溃恢复生命周期、可选 checkpoint/存储加密以及 Python 侧新增功能的边界结论。
+与历史文档冲突时以本文为准。
 
-**一句话边界：** Python 负责网络/协议、会话、认证、权限、SQL、数据字典、约束、事务/保存点、
-触发器、函数、序列、列级加密和生命周期；C++ `db_hotpath` 只负责带类型行存储、B+ 树索引和
-原生排序，并在 API v2 可选扩展下提供存储透明加密。C++ 不解析 SQL、不认识表名/列名/用户名/角色/权限、
-触发器、函数、密钥名或业务规则。
+**一句话边界：** Python 负责网络/协议、会话、认证/权限、SQL、数据字典、约束、事务/保存点/锁语义、
+触发器、函数、序列、列级加密、恢复门控和备份恢复编排；C++ `db_hotpath` 负责带类型行存储、
+B+ 树索引、原生排序以及 **WAL/fsync/checkpoint/REDO-UNDO/页与索引原子持久化**，并在可选扩展下提供
+透明存储加密。C++ 不解析 SQL、不认识表名/列名/用户名/角色/权限、触发器、函数、密钥名或业务规则。
+**Python 不得假装实现页级 WAL 或掉电恢复。**
 
 ## 1. 职责边界
 
@@ -23,25 +26,33 @@ Python 侧新增功能的边界结论。与历史文档冲突时以本文为准�
 
 - HTTP/1.1 JSON 服务、可选 TLS、请求体/`Content-Type` 校验、错误响应；
 - 认证（用户名/密码哈希）、会话、用户/角色/GRANT/REVOKE、对象级与密钥访问权限、审计/脱敏；
+- 列级 SELECT/UPDATE 权限（ColumnGrant）、`SET ROLE`、`CURRENT_USER` 的会话授权上下文；
 - SQL 词法/语法/绑定/类型检查/名称解析/计划/执行，DDL/ALTER TABLE 重建、依赖管理；
 - Data Dictionary/Catalog（schema、表、列、约束、索引、视图、序列、触发器、函数、用户/角色/授权）、
   系统目录只读视图、会话参数、CatalogVersion 与 v1→v2 迁移；
-- 保存点栈和 Python UndoLog、事务状态机、ExecutionGate、全局串行执行调度；
+- 保存点栈和 Python UndoLog、事务状态机、ExecutionGate、LockManager 的表/行锁逻辑语义、
+  `SELECT ... FOR UPDATE`、全局串行执行调度；
 - 约束（NOT NULL/CHECK/PK/UNIQUE/FK 及外键动作）、显式索引维护、结果编码；
 - 列级加密、KeyProvider/信封密钥管理、列级密钥访问；存储加密能力协商与密钥传递；
-- 生命周期、启动一致性检查、关闭、全部会话失效、错误到协议/ SQLSTATE 的映射。
+- 生命周期、启动恢复状态门控、Catalog 一致性检查、关闭、全部会话失效、错误到协议/ SQLSTATE 的映射；
+- `RecoveryCoordinator`：`clean`/`recovered`/`recovery_failed` 门控、恢复失败拒绝服务/故障关闭；
+- 备份恢复编排：冷备（获取执行权→回滚/关闭会话→Engine.close→复制 data_dir→重新 open）、恢复
+  （停服→替换目录→Engine.open/恢复→Catalog 一致性校验）；热备仅在 Engine 声明能力时协商；
+  Python 不用文件定时快照冒充 WAL，不在 Engine 仍打开时直接复制活数据目录。
 
 ### 1.2 C++ `db_hotpath` 负责
 
-1. `Engine` 生命周期与底层事务边界（打开/关闭/begin/commit/rollback），可选 API v2 存储透明加密；
-2. `TableStore` 按 `table_id` 读写带类型行、稳定 RID、批量原子插入和有界扫描；
-3. `BPlusTreeIndex` 按 `index_id` 保存类型化键元组 → RID 集合的唯一/非唯一索引；
-4. `sort_indices` 原生多键排序、NULL 次序、稳定性和 top-N；
-5. 物理表/索引 ID 清单与物理签名校验；
-6. 在 API v2 时对 `data_dir` 的落盘文件进行透明认证加密。
+1. `Engine` 生命周期与底层事务边界（打开/关闭/begin/commit/rollback）；
+2. **API v2 强制 WAL/fsync/原子提交、REDO-UNDO 恢复、`recovery_status`、页与索引一致性、
+   可选 checkpoint**（第 5 节）；可选 API v2 透明存储加密（第 6 节）；
+3. `TableStore` 按 `table_id` 读写带类型行、稳定 RID、批量原子插入和有界扫描；
+4. `BPlusTreeIndex` 按 `index_id` 保存类型化键元组 → RID 集合的唯一/非唯一索引；
+5. `sort_indices` 原生多键排序、NULL 次序、稳定性和 top-N；
+6. 物理表/索引 ID 清单与物理签名校验；
+7. 可选存储加密时对 `data_dir` 的落盘文件（含 WAL/日志/临时文件）进行透明认证加密。
 
 C++ 不负责：SQL、表名/列名、用户名、权限、Catalog、约束语义、外键动作、触发器、函数、序列、
-视图、保存点、审计、密码、列级加密或应用业务规则；不接收 SQL 字符串或密钥名。
+视图、保存点/锁业务、审计、密码、列级加密或应用业务规则；不接收 SQL 字符串或密钥名。
 **只有 Python Storage Gateway（`storage/engine_gateway.py`）可以 `import db_hotpath`。**
 
 ## 2. 类型、行、键与比较
@@ -92,12 +103,12 @@ C++ 不负责：SQL、表名/列名、用户名、权限、Catalog、约束语�
 
 ### 3.1 接受版本
 
-- Python 框架 v2.0 接受 `db_hotpath.API_VERSION` 为 **1 或 2**；其它值在导入/启动阶段失败，
-  不尝试兼容或降级。
-- **API_VERSION == 1**：完全沿用历史 API v1（所有既有类/函数/语义/错误表），没有 API v2 扩展；
-  此时 Python v2 仍可提供除透明存储加密之外的全部 v2 功能。
-- **API_VERSION == 2**：API v1 全部符号与语义不变，另加第 5 节的存储透明加密扩展。
-  只有实际实现该扩展的 C++ 构建才报告 2；当前未实现的构建保持 1。
+- **Python 服务 v2.0 要求 `db_hotpath.API_VERSION == 2`**；其它值在导入/启动阶段失败，
+  不尝试兼容或降级。API v1 只保留给旧版 v1.4 产品/兼容模式，不得作为已具备断电保护的 v2.0 服务启动。
+- **API_VERSION == 1**：完全沿用历史 API v1（所有既有类/函数/语义/错误表），没有 WAL/recovery、
+  checkpoint、加密等 API v2 扩展；缺少断电保护，不能用于本框架 v2.0 正常就绪。
+- **API_VERSION == 2**：API v1 全部符号与语义不变，另加第 5 节强制 WAL/fsync/恢复/可选 checkpoint；
+  第 6 节存储加密仍为可选能力。只有真正实现 WAL/REDO-UNDO/恢复状态契约的 C++ 构建才报告 2。
 - `ENGINE_VERSION` 是诊断字符串，不用于功能分支；不要从它推断能力。
 
 ### 3.2 API v2 新增模块属性
@@ -105,18 +116,19 @@ C++ 不负责：SQL、表名/列名、用户名、权限、Catalog、约束语�
 ```python
 API_VERSION: int                    # == 2
 ENGINE_VERSION: str
-CAPABILITIES: tuple[str, ...]       # 必须包含 "storage_encryption"；可包含未来能力名
+CAPABILITIES: tuple[str, ...]       # 必须包含 "crash_recovery"；可选 "checkpoint"/"storage_encryption"
 ```
 
-- `CAPABILITIES` 是小写能力名字符串元组；当前定义 `"storage_encryption"`。Python 必须忽略
-  不认识的未来名字，不得因出现新能力名而拒绝启动。
-- API v2 若缺少合法 `CAPABILITIES`（不是字符串元组或缺少 `"storage_encryption"`），
-  Python 启动失败，不能把半实现 API v2 当作可用加密。
+- `CAPABILITIES` 是小写能力名字符串元组。v2.0 **必须**包含 `"crash_recovery"`（API v2 的 WAL/fsync/
+  REDO-UNDO 恢复契约）；可选 `"checkpoint"`（`Engine.checkpoint()` 可用）和
+  `"storage_encryption"`（第 6 节）。Python 必须忽略不认识的未来名字，不得因出现新能力名而拒绝启动。
+- API v2 若缺少合法 `CAPABILITIES`、或不是字符串元组、或缺少 `"crash_recovery"`，
+  Python 启动失败/不可用（`recovery_failed` 或配置错误），不能把半实现 API v2 当作具备断电保护的 v2.0；
+  不得以 Python 层定时快照、复制文件或“每次 commit 后手动刷盘”来补此缺。
 - `API_VERSION == 1` 没有 `CAPABILITIES` 和 `Engine.is_encrypted`；Python 不得访问。
 - Python 的 `encryption_bridge` 只有在 `API_VERSION == 2` 且能力包含 `"storage_encryption"` 时
-  才调用 `Engine.open(..., encryption_key=...)`。若部署要求透明存储加密但当前 Engine 不支持，
-  启动失败并保持 `/health` 503；未要求加密时 API v1 正常运行并在 `/api/v2/health` 报告
-  `capabilities.storage_encryption=false`。
+  才调用带 `encryption_key` 的 `Engine.open`。要求透明存储加密但 Engine 不支持时启动失败/健康 503；
+  未要求时可在具备 `crash_recovery` 的 API v2 上启动，`capabilities.storage_encryption=false`。
 
 ## 4. API v1 强制基线（完整保留）
 
@@ -184,8 +196,9 @@ class BPlusTreeIndex:
 def sort_indices(keys: Sequence[Key], fields: Sequence[SortField], *, limit: int | None = None) -> tuple[int, ...]: ...
 ```
 
-`API_VERSION == 2` 时 `Engine.open` 增加关键字参数 `encryption_key: bytes | None = None` 并增加
-`is_encrypted` 只读属性（第 5 节）；其余全部签名完全相同。
+`API_VERSION == 2` 时 `Engine.open` 增加关键字参数 `encryption_key: bytes | None = None`，并增加
+`recovery_status`、`is_encrypted` 只读属性；若 `CAPABILITIES` 含 `"checkpoint"` 还提供 `checkpoint()`
+（第 5、6 节）。其余 API v1 方法的签名与语义保持完全相同；WAL/恢复语义见第 5 节。
 
 ### 4.2 Engine 生命周期与事务
 
@@ -306,31 +319,112 @@ pybind11 参数形态不匹配的 Python `TypeError` 属于调用方程序错误
 | `INTERNAL_ERROR` | 不应发生的内部错误 | 终态/内部故障；不向客户端泄露细节 |
 
 API v2 新增的 `ENCRYPTION_REQUIRED`、`WRONG_ENCRYPTION_KEY`、`ENCRYPTION_STATE_MISMATCH` 是
-`Engine.open` 的启动/打开错误，映射见第 5 节，不属于 SQLSTATE。
+`Engine.open` 的启动/打开错误，映射见第 6 节，不属于 SQLSTATE。
 
-## 5. API v2 存储透明加密扩展（可选）
+## 5. API v2 强制：WAL、fsync、恢复与 checkpoint
 
-### 5.1 新增签名与属性
+### 5.1 API v2 新增签名与恢复状态
 
 ```python
 API_VERSION: int                         # == 2
-CAPABILITIES: tuple[str, ...]            # 必须包含 "storage_encryption"
+CAPABILITIES: tuple[str, ...]            # 必须含 "crash_recovery"；可选 "checkpoint" / "storage_encryption"
 
 class Engine:
     @staticmethod
     def open(data_dir: str, *, encryption_key: bytes | None = None) -> Engine: ...
 
     @property
-    def is_encrypted(self) -> bool: ...
+    def recovery_status(self) -> str: ...   # "clean" 或 "recovered"；成功打开后只读
+
+    @property
+    def is_encrypted(self) -> bool: ...     # 未启用存储加密也必须有此属性（false）
+
+    def checkpoint(self) -> None: ...       # 仅当 CAPABILITIES 含 "checkpoint" 时可用
+```
+
+- `Engine.open` 在返回前**自动完成启动恢复**（WAL 扫描、REDO/UNDO、页/索引一致性验证）。成功返回后
+  `recovery_status` 只能是 `"clean"`（新库或上次干净关闭）或 `"recovered"`（存在需要恢复的 WAL 且恢复成功）；
+  API 不把 `"recovery_failed"` 作为带 Engine 对象的状态返回。
+- 恢复失败、WAL/日志损坏、页/索引校验失败、恢复 I/O 失败时 `Engine.open` 抛
+  `HotpathError.code="IO_ERROR"` 或 `"INTERNAL_ERROR"`，**不返回 Engine**、释放目录排他锁；不截断/覆盖
+  原始文件以便取证，不静默丢弃已提交记录。Python 记录 `recovery_failed` 并拒绝 v2 服务就绪。
+- `DATA_DIR_IN_USE`、参数/加密打开错误仍按本文件既有规则处理；`recovery_status` 成功打开后恒可读，
+  关闭后仍可读。API v1 没有这些属性。
+- `checkpoint()` 仅在 `CAPABILITIES` 包含 `"checkpoint"` 时存在；Python 必须按能力检查后调用，不能在
+  缺失时假定有该方法。`is_encrypted` 在 API v2 必须存在，未启用加密目录时为 `False`。
+
+### 5.2 WAL、提交与 fsync 的强制规则
+
+1. 所有表/索引/物理目录的修改必须经过活动 Engine 事务并产生可恢复的 WAL/undo-redo 记录。
+   C++ 内部可选择 WAL 格式、页布局、redo/undo、影子页或等价方案，但必须满足本节外部语义。
+2. `Engine.commit()` 只有在本次事务的 WAL 变更记录与提交记录已经写入持久介质并完成
+   **fsync / Windows `FlushFileBuffers` / 等价持久化**后才可返回。不得仅写入 OS 缓存或用
+   Python `fsync`、`flush`、定时快照代替；不得提供跳过 fsync 的“快速提交”参数。
+3. WAL 顺序必须早于或同时保证相应数据页/索引页的持久化（write-ahead 规则）。使用组提交/批处理时，
+   任何一个成功返回必须保证该事务及其之前所有已成功提交事务已经持久化；失败时不得报告成功。
+4. `commit()` 写 WAL/fsync/发布提交记录失败：抛 `HotpathError`（`IO_ERROR` 或 `INTERNAL_ERROR`），
+   Engine 进入终态关闭；提交结果未知，Python 不得自动重试 COMMIT，全部会话失效并映射 `INTERNAL_ERROR`。
+5. `rollback()` 和未提交事务的修改在崩溃/强杀/断电后不得生效；已返回成功的 `commit()` 在随后任意时刻
+   进程崩溃或断电后重开必须保留。`close()` 成功前应确保已提交数据持久化；关闭时存在未提交事务按其
+   既有语义回滚/拒绝，不使其变成已提交数据。
+6. `begin/commit/rollback/close` 的 API v1 错误后置条件（终态关闭、句柄失效、目录锁释放、只能重开）
+   全部继续适用；WAL 不得把失败提交变成长时间未决的可写状态。
+
+### 5.3 恢复完整性
+
+- `Engine.open` 恢复流程必须：识别最后一个有效日志/提交边界，对已提交事务按序且**恰好一次**重放 REDO，
+  对未提交/不完整事务执行 UNDO 或等价回滚；验证表、索引、RID/物理目录/物理签名与页校验。
+- 崩溃时在任意语句/任意字节位置截断的尾部 WAL（torn write）：仅当能证明其不属于已完成提交时可丢弃/忽略
+  尾片段；不能把已 fsync 提交标记的事务丢掉。日志/页校验和损坏属于恢复失败，不得重建为空库或忽略错误。
+- 恢复必须幂等：恢复过程中再次崩溃后重开仍能得到相同已提交状态；重复 `commit()` 不得被重放两次。
+  已提交行的 RID 在恢复后稳定；物理表/索引 ID 与 `list_table_ids/list_index_ids` 一致。
+- 恢复只负责物理一致性，不执行 SQL/业务规则、不解析 Catalog JSON；Python 在 Engine 成功 open 后
+  加载/校验 Catalog 并据此门控。若 Catalog 与物理对象不一致，按第 7 节停止服务，不自动猜测修复。
+- 必须覆盖以下故障注入验收：COMMIT 成功返回后立即强杀进程、提交各阶段强杀、断电模拟、
+  fsync 失败、WAL 尾部截断、WAL/页校验字节翻转、恢复中再次崩溃、checkpoint 中崩溃。
+  恢复失败必须保持原目录可用于后续取证/恢复，且 `/health` 不为 200。
+
+### 5.4 checkpoint（可选能力）
+
+- 若声明 `"checkpoint"`，`Engine.checkpoint()` 必须刷新所有已提交脏页/索引/WAL、原子写入并 fsync
+  持久化 checkpoint 元数据，之后才可安全截断/回收已被 checkpoint 覆盖的 WAL。崩溃发生在 checkpoint
+  任意阶段都必须能在下次 open 恢复；只截断已确认持久且不再需要的日志。
+- checkpoint 成功返回前完成持久化；失败抛 `IO_ERROR`/`INTERNAL_ERROR` 并使 Engine 终态关闭。
+  Python 可在关闭/备份编排前尝试调用，但不是每笔 COMMIT 的必需步骤；未声明能力时不得调用，
+  WAL 可持续增长并由恢复扫描处理，具体容量/性能由 C++ 说明。
+
+### 5.5 备份/恢复编排与 Python 门控
+
+- v2.0 基线采用 **Python 冷备编排**（框架 4.9）：获取执行权 → 回滚/关闭会话 → `Engine.close()` →
+  仅复制已关闭且一致的 `data_dir`（含其 WAL/元数据）→ 重新 `Engine.open` 并校验；备份目录必须可通过
+  `Engine.open` 恢复。不得在 Engine 打开/有活动事务时直接复制文件目录冒充一致热备。
+- 恢复编排：停服 → 校验/替换完整数据目录 → `Engine.open` 自动恢复 → Catalog/物理一致性校验 →
+  重新开放服务。恢复失败保持不可用，不以空库启动。
+- API v2 **不要求** `Engine.backup(target)`/`Engine.restore(source)` 签名；未来若提供 C++ 热备/物理备份，
+  必须另立能力名/版本并单独验收，不得混入 v2.0 的 `crash_recovery` 语义或谎报 `backup=true`。
+- Python `RecoveryCoordinator` 必须：Engine 未 open/恢复失败/缺 `crash_recovery` 时 `ready=false`；
+  `clean` 或 `recovered` 后仍需 Catalog 校验通过才允许 `/health` 200；`recovery_failed` 记录审计/日志并
+  保持 503，不创建业务会话。
+
+## 6. API v2 可选扩展：存储透明加密
+
+### 6.1 可选能力与签名
+
+```python
+# API v2 模块始终有这些成员；仅当 CAPABILITIES 含 "storage_encryption" 才支持非空密钥。
+# 不支持时 Python 不传密钥，is_encrypted 恒为 False。
 ```
 
 - `data_dir` 仍是唯一位置参数；`encryption_key` 只能关键字传入，默认 `None` 与 API v1 `open(data_dir)` 相同。
 - `is_encrypted` 只读 bool，Engine 成功打开后恒可读取，关闭后仍可读取；表示当前目录实例是否以加密模式打开。
+- 仅当 `CAPABILITIES` 包含 `"storage_encryption"` 时允许传入非 `None` 的密钥；否则 Python 不传密钥，
+  直接传密钥是无效配置（`INVALID_ARGUMENT`），不得把未加密目录当作加密目录。存储加密是可选能力：
+  **不具备它仍可满足 v2.0**，只要 `crash_recovery` 等强制项为 true。
 - `encryption_key` 必须是恰好 32 字节的 `bytes`（若实现额外支持更长密钥，必须单独文档化；v2.0 基线为 32）。
   长度/形态不符抛 `HotpathError.code="INVALID_ARGUMENT"`，不创建/修改目录；Python 在调用前校验并视为
   启动配置错误，不记录密钥。
 
-### 5.2 打开/创建/重开状态
+### 6.2 打开/创建/重开状态
 
 | 目录状态 | `encryption_key=None` | 提供正确 32 字节 `encryption_key` |
 | --- | --- | --- |
@@ -343,7 +437,7 @@ class Engine:
 错误消息不得含密钥、明文或内部路径。同一加密目录正确密钥正常关闭后可重开，已提交表/行/索引/字典
 均恢复；未提交事务按 v1 回滚；`close()` 幂等与锁释放规则不变。不得明文降级打开加密目录。
 
-### 5.3 加密机密性/完整性要求
+### 6.3 加密机密性/完整性要求
 
 - C++ 内部算法、密钥派生/随机数、页/快照/WAL/临时文件格式自由，但对外必须满足：
   1. 所有 Engine 持久化的数据（表行、索引键/RID、物理目录与签名、保留字典表内容及实现可能产生的
@@ -360,7 +454,7 @@ class Engine:
   Python KeyProvider 可以在 Engine 外重新包装/轮换主密钥（信封加密）；真正更换 DEK 需未来版本接口
   或逻辑导出/重加密，不属于 v2.0。
 
-### 5.4 新增 `HotpathError.code` 与 Python 行为
+### 6.4 新增 `HotpathError.code` 与 Python 行为
 
 | code | 触发 |
 | --- | --- |
@@ -374,7 +468,7 @@ Python 让服务启动失败或保持未就绪，`/health` 返回 503 `SERVICE_U
 已打开 Engine 的运行期加密 I/O/认证失败属于 `IO_ERROR`/`INTERNAL_ERROR`：按 v1 终态关闭规则处理，
 映射为协议 `INTERNAL_ERROR`/HTTP 500，全部会话失效，`/health` 503。
 
-## 6. 数据字典、版本迁移与一致性
+## 7. 数据字典、版本迁移与一致性
 
 - Python Data Dictionary 权威副本在 Engine 保留 `table_id=1` 的普通表中，以普通带类型行保存
   （JSON 文本载荷 + 根行）；C++ 只当普通表/行读写，不解析 JSON、表名或逻辑字段。
@@ -393,9 +487,10 @@ Python 让服务启动失败或保持未就绪，`/health` 返回 503 `SERVICE_U
 - Python 分配 `table_id`/`index_id` 为正整数并避开保留 ID；`list_table_ids/list_index_ids` 是启动
   一致性判断唯一来源；C++ 不提供逻辑名、owner、ACL 或版本信息。
 
-## 7. Python v2 全量职责（不新增 C++ 方法）
+## 8. Python v2 全量职责（除第 5 节 WAL/recovery 外不新增 C++ 存储方法）
 
-以下 v2 功能全部由 Python 通过 API v1 的现有表/索引/排序调用完成；C++ 接口无需变化：
+以下 v2 功能全部由 Python 通过 API v2 保留的现有表/索引/排序调用完成；除第 5 节 WAL/fsync/恢复/
+checkpoint 外，C++ 无需为这些逻辑功能新增方法：
 
 - **保存点**：SAVEPOINT/ROLLBACK TO/RELEASE 的保存点栈与行/索引前镜像 UndoLog 在 Python。
   C++ 没有页级 savepoint；Python 用已有 `insert/update/delete` 与索引维护恢复 DML 前镜像。
@@ -418,13 +513,16 @@ Python 让服务启动失败或保持未就绪，`/health` 返回 503 `SERVICE_U
   不持有列密钥；对密文的排序/唯一/范围按字节语义，应用需用额外摘要列实现可搜索明文语义。
   `capabilities.column_encryption` 仅在已配置 KeyProvider 且启用时 true。
 - **TLS**：Python HTTP 层/反向代理；可选证书/私钥/最低版本配置，C++ 不参与。
-- **备份编排**：v2.0 不新增 C++ 备份/恢复方法；`backup` 默认 false，不直接复制打开中的 Engine 文件来
-  假装一致备份。以后新增备份接口必须另立 API 版本/能力并完成双方验收。
+- **备份编排**：v2.0 不要求 C++ `Engine.backup/restore` 方法；Python 冷备编排
+  （关闭 Engine 后复制完整 data_dir，再重开）是基线，`capabilities.backup` 在编排可用时为 true。
+  不直接复制打开中的 Engine 文件假装一致热备；未来新增 C++ 热备必须另立 API 版本/能力并单独验收。
 
-API v1 仍被 Python v2 接受：除透明存储加密必须 API v2 外，以上 v2 逻辑均可运行在 API v1 之上。
-Python 不得硬编码要求 `API_VERSION == 2`，也不得在 API v1 上报告 `storage_encryption=true`。
+**框架 v2.0 的 Python 服务必须使用 API_VERSION == 2 且 `CAPABILITIES` 含 `"crash_recovery"`。**
+API v1 可以继续承载旧版 v1.4，但不能作为本框架 v2.0 的正常就绪后端（缺少 WAL/恢复）；Python 不得把
+API v1 上的 `crash_recovery` 报成 true，也不得在缺少它时启动业务 HTTP 服务。存储加密仍可与
+API v2 的 crash_recovery 能力无关地如实为 false。
 
-## 8. 线程、GIL、生命周期与版本
+## 9. 线程、GIL、生命周期与版本
 
 - Engine/TableStore/BPlusTreeIndex 非线程安全。Python 用 EngineGateway 短引擎级 `RLock`
   串行化每次原生调用，并在整个底层事务的调用序列期间不让其它线程进入 C++；**跨 HTTP 请求的
@@ -437,13 +535,14 @@ Python 不得硬编码要求 `API_VERSION == 2`，也不得在 API v1 上报告 
   Python 按 `句柄.close()` → `Engine.close()` 顺序释放。API v2 关闭时同样释放锁/句柄/未提交事务，
   不因加密保留后台线程或密钥句柄。
 - 版本规则：删除/改名、改变既有参数/返回值语义/错误码含义必须递增 API_VERSION；纯内部优化不需要。
-  API v2 的增量扩展对 API v1 向后兼容，只有实际实现加密能力的 C++ 才报告 2。
+  API v2 的存储接口对 API v1 向后兼容，但只有实现 WAL/fsync/REDO-UNDO/恢复状态契约的 C++ 才报告 2；
+  仅仅实现存储加密而没有崩溃恢复的构建不得报告符合 v2.0 的 API v2。
 
-## 9. 验收用例
+## 10. 验收用例
 
-### 9.1 API v1 基线（每项仍必须通过，API v1/API v2 都适用）
+### 10.1 API v1 存储基线（API v2 的强制基础，每项仍必须通过）
 
-1. 模块符号/签名/属性、`API_VERSION==1`（或 v2 时基线相同）、`HotpathError.code/message`；
+1. 模块符号/签名/属性、`API_VERSION==2`（基线方法与 API v1 相同）、`HotpathError.code/message`；
 2. `Engine.open` 新目录/独占 `DATA_DIR_IN_USE`/close 后重开/未关闭句柄 `CLOSED`；
 3. begin/commit/rollback 持久性、正常关闭未提交回滚、重开恢复；
 4. 表 CRUD、稳定不重用 RID、`get/get_many/scan(after_rid,limit)/count` 顺序与边界；
@@ -459,36 +558,45 @@ Python 不得硬编码要求 `API_VERSION == 2`，也不得在 API v1 上报告 
 14. `DECIMAL` 数值等价（1.0/1.00/1E+0、-0/0）在写/查/删/唯一/排序全按精确值；
 15. 失败后置条件：commit/rollback 异常后 Engine 终态关闭、目录锁释放、重新 open 可读；
     其他 IO/INTERNAL 同样终态；普通 RESOURCE_EXHAUSTED 无部分修改且可回滚；
-16. 数据字典与 DDL 同 Engine 事务、迁移/启动一致性、新库初始化判定（见第 6 节）；
+16. 数据字典与 DDL 同 Engine 事务、迁移/启动一致性、新库初始化判定（见第 7 节）；
 17. 包括 `after_rid` 分页/`get_many`/新增类型等在内的测试不得回归。
 
-### 9.2 API v2 可选加密扩展（C++ 实现 API v2 时必须通过）
+### 10.2 API v2 断电保护/恢复（强制）与可选加密
 
-1. **API 协商**：API v1 模块无 `CAPABILITIES`/`is_encrypted` 时 Python v2 仍可运行；API v2 模块
-   `API_VERSION==2`、`CAPABILITIES` 是含 `"storage_encryption"` 的字符串元组；
-   缺少能力声明/非元组在 Python 启动失败。
-2. **新建加密**：空目录 + 正确 32 字节密钥 → `is_encrypted=True`；建表、插入、提交、关闭、用同密钥
-   重开后数据/索引/字典完整；`Engine.open(dir)` 无密钥报 `ENCRYPTION_REQUIRED`。
-3. **错误密钥/状态**：加密目录+错误密钥报 `WRONG_ENCRYPTION_KEY`，不改文件、不泄露信息；
-   明文目录+密钥报 `ENCRYPTION_STATE_MISMATCH`；错误密钥长度/非 bytes 报 `INVALID_ARGUMENT`；
-   失败后无残留目录锁，可用正确参数重新 open。
-4. **落盘机密性/完整性**：加密目录关闭后扫描其中全部文件（快照、索引、任何日志/临时文件、字典载荷）
-   不得出现写入的唯一明文文本/数字标记；修改密文任一字节能被认证检测并拒绝读取，不能输出错误明文。
-5. **事务/算法**：加密模式下 v1 的全部事务、批量原子性、唯一冲突、回滚、提交、DDL/drop、两种时间戳、
-   DECIMAL 数值等价、索引前缀/范围、sort_indices 等验收全部通过；commit/rollback 失败后仍终态关闭。
-6. **Python 映射**：API v1 + 未要求加密 → 服务运行且 health `storage_encryption=false`；
-   API v1 + 要求加密 → 启动失败/health 503；API v2 + 正确密钥 → health true；
-   API v2 + 明文打开 → false；密钥/口令不进入日志/错误/健康响应。
-7. **密钥边界**：主密钥重新包装（DEK 不变）不需要重开 Engine；无 `rekey()` 的 API v2 不能声称
+1. **API 协商（强制）**：`API_VERSION==2`、`CAPABILITIES` 是含 `"crash_recovery"` 的字符串元组；
+   API v1/缺少 `crash_recovery` 时 Python v2 服务必须启动失败/健康 503，不得报告 `crash_recovery=true`。
+   `checkpoint`/`storage_encryption` 仅按能力可选。
+2. **提交持久性**：`commit()` 返回成功后立即强杀进程（包括提交记录刚 fsync 前后各点）重开，表/索引/
+   RID/字典及 DDL 全部保留；未提交事务在 commit 前强杀后重开不可见；重复重开幂等不重复修改。
+3. **断电/故障注入**：WAL write/fsync、checkpoint、表/索引页写入各阶段强杀或模拟掉电；尾部 WAL
+   截断/不完整记录可安全恢复；页/日志校验损坏、fsync 失败或恢复失败必须抛 `IO_ERROR`/`INTERNAL_ERROR`，
+   不返回 Engine、不截断原目录、健康 503；恢复中再次崩溃仍可恢复。禁止跳过 fsync 的提交路径。
+4. **恢复完整性**：多事务提交顺序、rollback/aborted、DDL create/drop、批量插入唯一冲突、索引前缀/范围、
+   两种时间戳与 DECIMAL 数值等价在崩溃恢复后一致；`recovery_status` 为 `recovered`，干净关闭重开为
+   `clean`；恢复失败绝不返回假 `clean`/空库。
+5. **checkpoint**：声明能力时，checkpoint 前/中/后崩溃均恢复全部已提交；只有已持久化覆盖的 WAL 可回收；
+   未声明能力时 Python 不调用且其缺失不影响 crash_recovery。checkpoint 失败后 Engine 终态关闭。
+6. **Python 门控/备份**：open 成功后 catalog 校验通过才 health 200；`clean`/`recovered` 可见，
+   recovery_failed 或缺少 crash_recovery 时 503；冷备关闭后复制、恢复后重开并校验 Catalog/物理对象一致；
+   备份/恢复失败不可写半状态；Python 不得直接复制打开中的数据目录或定时快照冒充 WAL。
+7. **可选加密协商**：`storage_encryption` 未声明时 Python 不传密钥且 health false 仍可正常 v2 服务；
+   声明时正确密钥 → is_encrypted true/health true；无密钥/错密钥报 `ENCRYPTION_REQUIRED`/
+   `WRONG_ENCRYPTION_KEY`；明文目录+密钥 `ENCRYPTION_STATE_MISMATCH`；密钥不进日志/错误。
+8. **加密落盘/事务**：启用加密后全部文件（含 WAL、日志、临时、快照、索引、字典）无明文标记；
+   密文/标签被篡改拒绝读取；加密模式下 CRUD/批量原子性/唯一冲突/回滚/提交/DDL/重启恢复全部通过；
+   密钥错误/损坏不得打开为明文；commit/rollback 失败仍终态关闭。
+9. **密钥边界**：主密钥重新包装（DEK 不变）不需要重开 Engine；无 `rekey()` 的 API v2 不能声称
    已完成 DEK 轮换；API v2 不得接受/忽略错误密钥后仍打开成功。
 
-## 10. 明确不在 v2.0 C++ 接口范围
+## 11. 明确不在 v2.0 C++ 接口范围
 
 - SQL 词法/解析/绑定/优化/执行、表名/列名/用户名/角色/权限、视图/函数/触发器/序列/保存点逻辑；
 - 行/列级加密函数、密钥名、KeyProvider、密码哈希、TLS、审计（Python 侧）；
 - 页级/行级 savepoint、MVCC、并发事务、死锁检测、分布式事务；
-- WAL/崩溃恢复、页级备份/恢复、备份加密 API（未来另立 API 版本/能力）；
+- 页级热备/物理备份恢复/备份加密 API（v2.0 基线是 Python 冷备编排；未来另立 API 版本/能力）；
+- WAL 内部格式、日志/页面布局与 checkpoint 算法实现细节由 C++ 内部决定，但必须满足第 5 节外部契约。
 - 任何具体应用的业务表、业务规则或 PostgreSQL wire protocol。
 
-若 C++ 未实现第 5 节的可选 API v2 扩展，框架 v2.0 仍可完全依赖 API v1 基线运行；此时
-`storage_encryption` 必须如实为 false，不能把 OS/卷加密或列级加密冒充存储透明加密。
+若 C++ 未实现第 5 节的 API v2 强制 WAL/fsync/恢复契约，则该后端**不是**框架 v2.0 的合格引擎：
+Python 应报告未就绪/启动失败，不能以 API v1 正常运行来冒充 v2.0，也不能用 Python 定时快照/复制文件
+冒充 WAL/断电保护。存储透明加密仍为可选；不具备时 `storage_encryption=false` 仍可满足 v2.0。
