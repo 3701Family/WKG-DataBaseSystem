@@ -1,0 +1,1 @@
+"""Protocol result encoding."""
