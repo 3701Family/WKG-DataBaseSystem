@@ -384,6 +384,25 @@ def test_v2_trigger_if_elsif_else(v2):
     assert client.execute(admin, "SELECT v FROM trg_if ORDER BY id")[1]["rows"] == [["fallback"], ["ABC"]]
 
 
+def test_v2_trigger_declare_variables(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE trg_decl (id INT, v TEXT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION trg_decl_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'DECLARE prefix TEXT := ''pre-''; BEGIN prefix := prefix || NEW.v; NEW.v := prefix; RETURN NEW; END'",
+    )
+    assert status == 200, error
+    assert client.execute(
+        admin,
+        "CREATE TRIGGER trg_decl_tr BEFORE INSERT ON trg_decl FOR EACH ROW EXECUTE FUNCTION trg_decl_fn()",
+    )[0] == 200
+    status, error = client.execute(admin, "INSERT INTO trg_decl VALUES (1, 'abc')")
+    assert status == 200, error
+    assert client.execute(admin, "SELECT v FROM trg_decl")[1]["rows"] == [["pre-abc"]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]

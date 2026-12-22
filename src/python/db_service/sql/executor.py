@@ -72,6 +72,7 @@ from db_service.sql.binder import (
     Scope,
     ScopeColumn,
     _derive_name,
+    function_sql_type,
 )
 from db_service.sql.coercion import (
     apply_type_constraints,
@@ -3241,6 +3242,10 @@ class SqlExecutor:
         tokens = tokenize(function.body)
         position = 0
         no_return = object()
+        local_values: list[Any] = []
+        local_types: list[Any] = []
+        local_defaults: list[Any] = []
+        variable_positions: dict[str, int] = {}
 
         def is_word(word):
             return (
@@ -3255,6 +3260,53 @@ class SqlExecutor:
                 and tokens[position].kind == "PUNCT"
                 and tokens[position].value == ";"
             )
+
+        if is_word("declare"):
+            position += 1
+            while position < len(tokens) and not is_word("begin"):
+                if is_semicolon():
+                    position += 1
+                    continue
+                variable_name = tokens[position].value
+                position += 1
+                type_start = position
+                while (
+                    position < len(tokens)
+                    and not is_semicolon()
+                    and not (tokens[position].kind == "OP" and tokens[position].value in ("=", ":"))
+                ):
+                    position += 1
+                type_tokens = tokens[type_start:position]
+                default_tokens = None
+                if position < len(tokens) and tokens[position].kind == "OP":
+                    if tokens[position].value == ":":
+                        position += 1
+                    if position < len(tokens) and tokens[position].kind == "OP" and tokens[position].value == "=":
+                        position += 1
+                    default_start = position
+                    while position < len(tokens) and not is_semicolon():
+                        position += 1
+                    default_tokens = tokens[default_start:position]
+                if is_semicolon():
+                    position += 1
+                if not type_tokens:
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "variable declaration is missing a type")
+                type_name = " ".join(token.value for token in type_tokens)
+                try:
+                    variable_type = function_sql_type(type_name)
+                except SqlError:
+                    variable_type = function_sql_type(type_tokens[0].value.lower())
+                local_index = len(local_values)
+                variable_positions[variable_name.lower()] = local_index
+                trigger_scope.columns.append(ScopeColumn(
+                    None, variable_name, variable_type,
+                    len(scope_columns) + local_index,
+                ))
+                local_values.append(None)
+                local_types.append(variable_type)
+                local_defaults.append(default_tokens)
+            if is_word("begin"):
+                position += 1
 
         def parse_block(stop_words):
             nonlocal position
@@ -3322,6 +3374,8 @@ class SqlExecutor:
                     statements.append(("assign", statement_tokens))
                 elif word == "raise":
                     statements.append(("raise", statement_tokens))
+                elif word in variable_positions:
+                    statements.append(("assign_var", statement_tokens))
                 elif word == "end":
                     break
                 else:
@@ -3342,12 +3396,20 @@ class SqlExecutor:
                 view_stack=(), allow_columns=True,
             )
 
+        def env_values():
+            return tuple(list(old_tuple) + new_values + local_values)
+
+        for local_index, default_tokens in enumerate(local_defaults):
+            if default_tokens is not None:
+                bound_default = bind_tokens(default_tokens, local_types[local_index])
+                local_values[local_index] = self._eval(bound_default, EvalEnv(env_values()))
+
         def execute_block(statements):
             for statement in statements:
                 kind = statement[0]
                 if kind == "if":
                     _, branches, else_statements = statement
-                    env = EvalEnv(tuple(list(old_tuple) + new_values))
+                    env = EvalEnv(env_values())
                     chosen = None
                     for condition_tokens, body_statements in branches:
                         if self._eval(bind_tokens(condition_tokens, BOOL_TYPE), env) is True:
@@ -3398,8 +3460,24 @@ class SqlExecutor:
                         sql_type_from_column(table.columns[column_index]),
                     )
                     new_values[column_index] = self._eval(
-                        bound, EvalEnv(tuple(list(old_tuple) + new_values))
+                        bound, EvalEnv(env_values())
                     )
+                elif kind == "assign_var":
+                    stmt_tokens = statement[1]
+                    variable_name = stmt_tokens[0].value.lower()
+                    local_index = variable_positions[variable_name]
+                    if len(stmt_tokens) < 3:
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "invalid variable assignment")
+                    if stmt_tokens[1].value == ":":
+                        if len(stmt_tokens) < 4 or stmt_tokens[2].value != "=":
+                            raise SqlError(sql_errors.SYNTAX_ERROR, "expected := in variable assignment")
+                        expr_start = 3
+                    elif stmt_tokens[1].value == "=":
+                        expr_start = 2
+                    else:
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "expected = or := in variable assignment")
+                    bound = bind_tokens(stmt_tokens[expr_start:], local_types[local_index])
+                    local_values[local_index] = self._eval(bound, EvalEnv(env_values()))
             return no_return
 
         if self.context is not None:
