@@ -39,6 +39,20 @@ CMakeLists.txt  仅用于构建 C++ 热路径扩展
 
 构建目录应放在仓库外（例如 `../.build-hotpath`），不要把生成文件写入源码目录。
 
+## Python 数据库服务
+
+Python 主体位于 `src/python/db_service`。启动前需要让 Python 能导入已构建的
+`db_hotpath` 扩展，并把 `src/python` 加入模块搜索路径：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src\python;$(Resolve-Path ..\.build-hotpath\Release)"
+python -m db_service --host 127.0.0.1 --port 8000 --data-dir D:\db-data\wkg
+```
+
+默认端口为 `8000`，接口根路径为 `/api/v1`，资源上限可通过
+`--max-request-bytes`、`--max-rows`、`--default-max-rows` 配置，实际生效值以
+`GET /api/v1/health` 返回的 `limits` 为准。数据目录应放在仓库外的持久位置。
+
 ## C++ 热路径扩展（db_hotpath）
 
 以下内容只涉及 `db_hotpath` 原生扩展的开发，不是整个 Python 数据库系统的启动
