@@ -36,7 +36,7 @@ from db_service.sql.nodes import (
     TypedLiteral,
     UnaryOp,
 )
-from db_service.sql.parser import parse_select
+from db_service.sql.parser import parse_select, parse_expression
 from db_service.security.privileges import PrivilegeChecker
 from db_service.sql.context import ExecutionContext
 from db_service.sql.type_system import (
@@ -54,6 +54,35 @@ from db_service.sql.type_system import (
 )
 
 _AGGREGATE_NAMES = {"count", "sum", "avg", "min", "max"}
+
+
+def function_sql_type(type_name: str) -> SqlType:
+    name = type_name.strip().lower()
+    if name in ("bool", "boolean"):
+        return BOOL_TYPE
+    if name in ("int", "integer", "int4"):
+        return int_type(32)
+    if name in ("bigint", "int8"):
+        return int_type(64)
+    if name in ("smallint", "int2"):
+        return int_type(16)
+    if name.startswith(("numeric", "decimal")):
+        parts = name.replace("numeric", "").replace("decimal", "").strip("() ")
+        if "," in parts:
+            p, s = parts.split(",", 1)
+            return decimal_type(int(p), int(s))
+        return decimal_type()
+    if name in ("text", "varchar", "character varying") or name.startswith(("varchar(", "character varying(")):
+        return text_type()
+    if name == "date":
+        return DATE_TYPE
+    if name in ("timestamp with time zone", "timestamptz"):
+        return TIMESTAMP_TYPE
+    if name in ("timestamp without time zone", "timestamp", "timestamp_ntz"):
+        return TIMESTAMP_NTZ_TYPE
+    if name in ("bytea", "bytes"):
+        return BYTES_TYPE
+    raise SqlError(sql_errors.UNDEFINED_TYPE, f'type "{type_name}" does not exist')
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +185,14 @@ class BoundCurrentDate:
 @dataclass(frozen=True)
 class BoundCurrentUser:
     type: SqlType = field(default_factory=text_type)
+
+
+@dataclass(frozen=True)
+class BoundUserFunction:
+    name: str
+    arg_nodes: tuple[Any, ...]
+    body: Any
+    type: SqlType
 
 
 @dataclass(frozen=True)
@@ -445,6 +482,7 @@ class Binder:
         self.context = context
         self.privileges = PrivilegeChecker(catalog)
         self.cte_scopes: list[dict[str, Any]] = []
+        self._binding_functions: set[str] = set()
 
     def _search_path(self) -> tuple[str, ...]:
         if self.context is None:
@@ -640,6 +678,82 @@ class Binder:
                 )
                 result_type = BYTES_TYPE if name == "encrypt" else text_type()
                 return BoundSpecialFunc(name, (key_arg, value_arg), result_type)
+            fn = self.catalog.functions.get(name)
+            if fn is not None:
+                if fn.language.lower() != "sql" or fn.return_type.lower() == "trigger":
+                    raise SqlError(
+                        sql_errors.UNDEFINED_FUNCTION,
+                        f"function {name} is not a callable SQL scalar function",
+                    )
+                if self.context is not None and not self.privileges.has_privilege(
+                    self.context.principal, "EXECUTE", "function", fn.name, owner=fn.owner
+                ):
+                    raise SqlError(
+                        sql_errors.INSUFFICIENT_PRIVILEGE,
+                        f'permission denied for function "{fn.name}"',
+                    )
+                if ast.star or ast.distinct:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "unsupported function call form")
+                if name in self._binding_functions:
+                    raise SqlError(sql_errors.INVALID_RECURSION, f'function "{name}" recursively calls itself')
+                if len(ast.args) > len(fn.args):
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"too many arguments for function {name}")
+                arg_nodes = []
+                arg_columns = []
+                for index, (arg_name, arg_type_name, default_sql) in enumerate(fn.args):
+                    arg_type = function_sql_type(arg_type_name)
+                    arg_columns.append(ScopeColumn(None, arg_name, arg_type, index))
+                    if index < len(ast.args):
+                        arg_nodes.append(self._bind_expr(
+                            ast.args[index], scope, expected=arg_type,
+                            allow_aggregate=False, select_ctx=select_ctx,
+                            view_stack=view_stack, allow_columns=allow_columns,
+                        ))
+                    elif default_sql is not None:
+                        arg_nodes.append(self._bind_expr(
+                            parse_expression(tokenize(default_sql)), Scope([]),
+                            expected=arg_type, allow_aggregate=False,
+                            select_ctx=None, view_stack=view_stack, allow_columns=False,
+                        ))
+                    else:
+                        raise SqlError(
+                            sql_errors.UNDEFINED_FUNCTION,
+                            f'function {name} requires more arguments',
+                        )
+                if len(arg_nodes) < len(fn.args):
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"too few arguments for function {name}")
+                arg_scope = Scope(arg_columns)
+                return_type = function_sql_type(fn.return_type)
+                body_text = fn.body.strip()
+                if body_text.lower().startswith("select"):
+                    parsed_body = parse_select(tokenize(body_text))
+                    if (
+                        len(parsed_body.items) != 1
+                        or parsed_body.items[0].is_star
+                        or parsed_body.from_items
+                        or parsed_body.where is not None
+                        or parsed_body.group_by
+                        or parsed_body.having is not None
+                        or parsed_body.order_by
+                        or parsed_body.distinct
+                    ):
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "SQL function body must be a single scalar SELECT expression",
+                        )
+                    body_ast = parsed_body.items[0].expr
+                else:
+                    body_ast = parse_expression(tokenize(body_text))
+                self._binding_functions.add(name)
+                try:
+                    body_node = self._bind_expr(
+                        body_ast, arg_scope, expected=return_type,
+                        allow_aggregate=False, select_ctx=None,
+                        view_stack=view_stack, allow_columns=True,
+                    )
+                finally:
+                    self._binding_functions.remove(name)
+                return BoundUserFunction(name, tuple(arg_nodes), body_node, return_type)
             if name in _AGGREGATE_NAMES:
                 return self._bind_aggregate(
                     ast,

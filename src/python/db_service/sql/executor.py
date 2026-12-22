@@ -25,6 +25,7 @@ from db_service.catalog.models import (
     CheckDef,
     ColumnDef,
     ForeignKeyDef,
+    FunctionDef,
     GrantDef,
     IndexDef,
     RoleDef,
@@ -50,6 +51,7 @@ from db_service.sql.binder import (
     BoundCurrentDate,
     BoundCurrentTimestamp,
     BoundCurrentUser,
+    BoundUserFunction,
     BoundSpecialFunc,
     BoundExists,
     BoundInList,
@@ -658,6 +660,9 @@ class SqlExecutor:
             return now.replace(tzinfo=None)
         if isinstance(expr, BoundSpecialFunc):
             return self._eval_special_func(expr, env)
+        if isinstance(expr, BoundUserFunction):
+            values = tuple(self._eval(arg, env) for arg in expr.arg_nodes)
+            return self._eval(expr.body, EvalEnv(values, None))
         if isinstance(expr, BoundScalarSubquery):
             rows = self._execute_select(expr.select, env)
             if not rows:
@@ -2750,10 +2755,59 @@ class SqlExecutor:
         self.catalog.replace(new_catalog)
 
     def _execute_create_function(self, stmt: CreateFunctionStmt) -> ExecutionResult:
-        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "CREATE FUNCTION is not implemented yet")
+        if stmt.language.lower() != "sql":
+            raise SqlError(
+                sql_errors.FEATURE_NOT_SUPPORTED,
+                "only LANGUAGE sql scalar functions are supported",
+            )
+        if stmt.name in self.catalog.functions:
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'function "{stmt.name}" already exists')
+        if not stmt.body.strip():
+            raise SqlError(sql_errors.SYNTAX_ERROR, "function body must not be empty")
+        arg_defs = []
+        seen_args = set()
+        for arg_name, arg_type_spec, default_sql in stmt.args:
+            if arg_name in seen_args:
+                raise SqlError(sql_errors.DUPLICATE_COLUMN, f'duplicate argument "{arg_name}"')
+            seen_args.add(arg_name)
+            arg_type = resolve_type_spec(arg_type_spec)
+            arg_defs.append((arg_name, arg_type.type_name, default_sql))
+        return_type = resolve_type_spec(stmt.return_type)
+        if return_type.code == "TEXT" and return_type.type_name.lower() == "trigger":
+            raise SqlError(
+                sql_errors.FEATURE_NOT_SUPPORTED,
+                "trigger functions are not supported yet",
+            )
+        new_catalog = self.catalog.clone()
+        new_catalog.functions[stmt.name] = FunctionDef(
+            name=stmt.name,
+            args=arg_defs,
+            return_type=return_type.type_name,
+            language="sql",
+            body=stmt.body,
+            volatility=stmt.volatility,
+            security=stmt.security,
+            owner=self._current_username(),
+        )
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
 
     def _execute_drop_function(self, stmt: DropFunctionStmt) -> ExecutionResult:
-        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "DROP FUNCTION is not implemented yet")
+        name = stmt.name
+        if name not in self.catalog.functions:
+            if stmt.if_exists:
+                return _command_result()
+            raise SqlError(sql_errors.UNDEFINED_FUNCTION, f'function "{name}" does not exist')
+        new_catalog = self.catalog.clone()
+        del new_catalog.functions[name]
+        new_catalog.grants = [
+            grant for grant in new_catalog.grants
+            if not (grant.object_type == "function" and grant.object_name == name)
+        ]
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
 
     def _execute_create_trigger(self, stmt: CreateTriggerStmt) -> ExecutionResult:
         raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "CREATE TRIGGER is not implemented yet")
