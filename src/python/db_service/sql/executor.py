@@ -81,7 +81,7 @@ from db_service.sql.coercion import (
     format_timestamp_utc,
 )
 from db_service.sql.lexer import tokenize, split_statements
-from db_service.sql.parser import parse_expression, parse_statement
+from db_service.sql.parser import parse_expression, parse_statement, parse_select
 from db_service.sql.planner import IndexScanPlan, Planner
 from db_service.sql.nodes import (
     AlterTableStmt,
@@ -3452,6 +3452,30 @@ class SqlExecutor:
                     statements.append(("raise", statement_tokens))
                 elif word in variable_positions:
                     statements.append(("assign_var", statement_tokens))
+                elif word == "select":
+                    into_index = next(
+                        (
+                            idx for idx, token in enumerate(statement_tokens)
+                            if token.kind == "WORD" and token.value.lower() == "into"
+                        ),
+                        None,
+                    )
+                    if into_index is None or into_index + 1 >= len(statement_tokens):
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "SELECT in trigger functions requires INTO a local variable",
+                        )
+                    target_variable = statement_tokens[into_index + 1].value.lower()
+                    if target_variable not in variable_positions:
+                        raise SqlError(
+                            sql_errors.UNDEFINED_OBJECT,
+                            f'variable "{target_variable}" does not exist',
+                        )
+                    select_tokens = (
+                        statement_tokens[:into_index]
+                        + statement_tokens[into_index + 2:]
+                    )
+                    statements.append(("select_into", target_variable, select_tokens))
                 elif word in ("insert", "update", "delete"):
                     statements.append(("sql", statement_tokens))
                 elif word == "end":
@@ -3669,6 +3693,27 @@ class SqlExecutor:
                     sql_tokens = expand_trigger_sql(statement[1])
                     sql_ast = parse_statement(sql_tokens)
                     self.execute(sql_ast, [])
+                elif kind == "select_into":
+                    target_variable, select_tokens = statement[1], statement[2]
+                    sql_tokens = expand_trigger_sql(select_tokens)
+                    select_ast = parse_select(sql_tokens)
+                    select_binder = Binder(self.catalog, [], self.context)
+                    bound_select = select_binder.bind_select(select_ast)
+                    if len(bound_select.output_columns) != 1:
+                        raise SqlError(
+                            sql_errors.CARDINALITY_VIOLATION,
+                            "SELECT INTO requires exactly one result column",
+                        )
+                    self.planner.plan(bound_select)
+                    selected_rows = self._execute_select(bound_select)
+                    if len(selected_rows) > 1:
+                        raise SqlError(
+                            sql_errors.CARDINALITY_VIOLATION,
+                            "SELECT INTO returned more than one row",
+                        )
+                    local_values[variable_positions[target_variable]] = (
+                        selected_rows[0][0] if selected_rows else None
+                    )
             return no_return
 
         if self.context is not None:

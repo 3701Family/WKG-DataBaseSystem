@@ -461,6 +461,30 @@ def test_v2_trigger_can_execute_dml(v2):
     assert client.execute(admin, "SELECT id, action FROM audit_log")[1]["rows"] == [[7, "INSERT"]]
 
 
+def test_v2_trigger_select_into_variable(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    for sql in (
+        "CREATE TABLE si_items (id INT)",
+        "INSERT INTO si_items VALUES (1), (2)",
+        "CREATE TABLE si_stats (id INT, total INT)",
+    ):
+        assert client.execute(admin, sql)[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION si_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'DECLARE n INT; BEGIN SELECT count(*) INTO n FROM si_items; NEW.total := n; RETURN NEW; END'",
+    )
+    assert status == 200, error
+    assert client.execute(
+        admin,
+        "CREATE TRIGGER si_tr BEFORE INSERT ON si_stats FOR EACH ROW EXECUTE FUNCTION si_fn()",
+    )[0] == 200
+    status, error = client.execute(admin, "INSERT INTO si_stats VALUES (1, 0)")
+    assert status == 200, error
+    assert client.execute(admin, "SELECT total FROM si_stats")[1]["rows"] == [[2]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]
