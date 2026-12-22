@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
@@ -20,6 +21,50 @@ from db_service.service import DatabaseService
 _logger = logging.getLogger("db_service")
 
 
+def _default_data_dir(default: str) -> str:
+    """Keep packaged mutable data outside the PyInstaller bundle."""
+
+    if not getattr(sys, "frozen", False):
+        return default
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return os.path.join(local_app_data, "WKG-DataBaseSystem", "data")
+    return os.path.join(os.path.expanduser("~"), ".wkg-database", "data")
+
+
+def _install_console_stop_handler(stop_event: threading.Event, done_event: threading.Event):
+    """Turn Windows console close/logoff into the graceful stop_event path."""
+
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def handler(event_code: int) -> bool:
+            stop_event.set()
+            if event_code in (2, 5, 6):  # CLOSE, LOGOFF, SHUTDOWN
+                done_event.wait(4.5)
+            return True
+
+        callback = handler_type(handler)
+        kernel32 = ctypes.windll.kernel32
+        if not kernel32.SetConsoleCtrlHandler(callback, True):
+            return None
+
+        def cleanup() -> None:
+            try:
+                kernel32.SetConsoleCtrlHandler(callback, False)
+            except Exception:
+                pass
+
+        return cleanup
+    except Exception:  # pragma: no cover - console handler is best effort
+        return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     defaults = Config()
     parser = argparse.ArgumentParser(
@@ -30,7 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=defaults.port, help="listen port")
     parser.add_argument(
         "--data-dir",
-        default=str(defaults.data_dir),
+        default=_default_data_dir(str(defaults.data_dir)),
         help="database data directory (created on first start)",
     )
     parser.add_argument(
@@ -90,10 +135,14 @@ def main(argv: list[str] | None = None) -> int:
     _logger.info("database service listening at %s/api/v1", base_url)
 
     stop_event = threading.Event()
+    shutdown_done = threading.Event()
 
     def request_stop(signum: int, frame: object) -> None:
         stop_event.set()
 
+    uninstall_console_handler = _install_console_stop_handler(
+        stop_event, shutdown_done
+    )
     try:
         signal.signal(signal.SIGINT, request_stop)
         if hasattr(signal, "SIGTERM"):
@@ -110,6 +159,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         service.stop()
+        shutdown_done.set()
+        if uninstall_console_handler is not None:
+            uninstall_console_handler()
     return 0
 
 

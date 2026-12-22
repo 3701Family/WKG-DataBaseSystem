@@ -37,7 +37,8 @@ CMakeLists.txt  仅用于构建 C++ 热路径扩展
 测试按“语言 → 模块”划分。其他 Python 侧模块的测试放在各自的
 `tests/python/<module>/` 下，不与 `db_hotpath` 混放。
 
-构建目录应放在仓库外（例如 `../.build-hotpath`），不要把生成文件写入源码目录。
+C++ 构建目录应放在仓库外（例如 `../.build-hotpath`）。Python 发布用的 `build/`
+文件夹位于仓库根目录并且已被 `.gitignore` 忽略；不要提交其中的生成文件。
 
 ## Python 数据库服务
 
@@ -52,6 +53,36 @@ python -m db_service --host 127.0.0.1 --port 8000 --data-dir D:\db-data\wkg
 默认端口为 `8000`，接口根路径为 `/api/v1`，资源上限可通过
 `--max-request-bytes`、`--max-rows`、`--default-max-rows` 配置，实际生效值以
 `GET /api/v1/health` 返回的 `limits` 为准。数据目录应放在仓库外的持久位置。
+
+## Python 命令行客户端
+
+独立的 HTTP 客户端位于 `src/python/db_cli`，不直接访问数据库文件或 `db_hotpath`：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src\python"
+python -m db_cli --host 127.0.0.1 --port 8000
+python -m db_cli --host 127.0.0.1 --port 8000 -c "SELECT 1;"
+```
+
+交互模式支持多行 SQL（按顶层 `;` 结束）、`\?`、`\conninfo`、`\q`，提示符会随
+`tx_state` 变为 `wkg=>`、`wkg=*>`、`wkg=!>`。标准输入被重定向时按管道模式逐条
+执行，遇到错误返回非零退出码；也可以使用 `-c/--command` 执行一次性命令。
+
+## Windows 发布程序
+
+仓库根目录的 `build/`（已被 `.gitignore` 忽略）本身是可整体放进 release 的
+完整程序目录，内含：
+
+```text
+build/
+  wkgdb-server.exe     # 双击启动 HTTP 服务，默认监听 127.0.0.1:8000
+  wkgdb-cli.exe        # 双击打开独立交互客户端，连接上面的服务
+  _internal/           # Python 运行时、库与 db_hotpath 扩展
+```
+
+打包后的 server 在未指定 `--data-dir` 时默认使用
+`%LOCALAPPDATA%\WKG-DataBaseSystem\data`，不会把可变数据写进程序目录或临时解包
+目录；CLI 默认连接 `127.0.0.1:8000`，也可用 `--host`、`--port` 指定地址。
 
 ## C++ 热路径扩展（db_hotpath）
 

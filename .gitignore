@@ -428,3 +428,6 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# PyInstaller release output (complete runnable application folder)
+build/

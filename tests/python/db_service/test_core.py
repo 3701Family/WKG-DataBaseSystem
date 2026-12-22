@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from db_service.config import Config
 from db_service.service_state import Phase, ServiceState
+from db_service.__main__ import _default_data_dir
 
 
 def test_config_defaults_and_limits():
@@ -29,3 +32,15 @@ def test_service_state_terminal_failure():
     assert state.is_terminal
     state.mark_ready()
     assert not state.is_ready
+
+
+def test_frozen_default_data_dir_uses_localappdata(monkeypatch, tmp_path):
+    assert _default_data_dir("data") == "data"
+    monkeypatch.setattr("db_service.__main__.sys.frozen", True, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    path = _default_data_dir("data")
+    assert path == str(tmp_path / "WKG-DataBaseSystem" / "data")
+    monkeypatch.delenv("LOCALAPPDATA")
+    assert _default_data_dir("data") == os.path.join(
+        os.path.expanduser("~"), ".wkg-database", "data"
+    )
