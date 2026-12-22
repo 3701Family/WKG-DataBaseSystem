@@ -77,8 +77,8 @@ python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg `
 
 也可用环境变量 `WKGDB_BOOTSTRAP_ADMIN`、`WKGDB_BOOTSTRAP_ADMIN_PASSWORD`。
 `GET /api/v2/health` 返回 `protocol_version=2`、`recovery_status`（`clean`/`recovered`）和按实现
-如实填写的 `capabilities`；当前已支持 `information_schema` 只读系统目录和列级 SELECT/UPDATE 权限，
-未实现的 ALTER TABLE、函数、触发器、备份等能力如实报告 `false`。
+如实填写的 `capabilities`；当前已支持 `information_schema` 系统目录、列级权限、ALTER TABLE、
+SQL 函数/重载、行级/语句级触发器、外键动作和冷备恢复编排。
 
 ## Python 命令行客户端
 
@@ -117,14 +117,14 @@ build/
 
 ## 安全说明
 
-当前 v1 是明文实现，尚未提供任何加密能力：
+当前 v2 的安全能力：
 
-- HTTP/JSON 连接为明文，没有 TLS；
-- `hotpath.snapshot` 等本地存储文件不加密，数据字典也是 Engine 内的明文 JSON 行；
-- 没有用户名/口令、令牌或 GRANT/REVOKE 权限控制，`session_id` 只是随机会话标识。
-
-因此服务只应部署在本机或受保护的可信网络内；敏感环境需要自行使用系统级磁盘加密、
-HTTPS 反向代理和网络隔离。落盘加密与账号权限属于尚未实现的新增需求。
+- `/api/v2` 使用用户名/密码认证会话；口令以随机盐 scrypt 哈希保存；支持用户/角色、GRANT/REVOKE、
+  OWNER、列级及对象级权限、`SET ROLE`；
+- 可选 TLS（`--tls-cert-file`/`--tls-key-file`）；未启用时 HTTP 仍为明文，只应在回环或受信网络使用；
+- 可选列级加密 `encrypt/decrypt`（`--column-key NAME=BASE64`）与可选 Engine 透明存储加密
+  （`--storage-encryption-key BASE64`，AES-256-GCM 保护 WAL/落盘文件）；未配置相应密钥时能力如实为 false；
+- 账号密码、密钥不写入响应/日志。生产部署仍应配合 TLS、网络隔离、系统磁盘加密与受保护的密钥存储。
 
 ## C++ 热路径扩展（db_hotpath）
 
