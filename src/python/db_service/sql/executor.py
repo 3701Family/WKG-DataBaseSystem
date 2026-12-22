@@ -230,17 +230,24 @@ class SqlExecutor:
                 distinct_records.append(record)
             records = distinct_records
 
+        offset = self._eval_limit(select.offset, "OFFSET", is_offset=True)
+        limit = self._eval_limit(select.limit, "LIMIT", is_offset=False)
+        start = offset or 0
         if select.order_by and records:
             keys = [record[1] for record in records]
             fields = [
                 (order.descending, order.nulls_first) for order in select.order_by
             ]
-            permutation = self.gateway.sort_indices(keys, fields, limit=None)
+            sort_limit = None
+            if limit is not None:
+                needed = start + limit
+                if needed < len(records):
+                    sort_limit = needed
+            permutation = self.gateway.sort_indices(
+                keys, fields, limit=sort_limit
+            )
             records = [records[index] for index in permutation]
 
-        offset = self._eval_limit(select.offset, "OFFSET", is_offset=True)
-        limit = self._eval_limit(select.limit, "LIMIT", is_offset=False)
-        start = offset or 0
         if limit is None:
             records = records[start:]
         else:

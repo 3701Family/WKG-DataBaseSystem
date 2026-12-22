@@ -401,6 +401,13 @@ def test_advanced_expressions_grouping_and_temporal_input(env):
         "SELECT i FROM nums ORDER BY i DESC"
     )["rows"] == [[None], [7], [-7]]
     assert env.execute(
+        "SELECT id FROM nums ORDER BY id DESC LIMIT 1 OFFSET 1"
+    )["rows"] == [[2]]
+    assert env.execute("SELECT id FROM nums ORDER BY id LIMIT 0")["rows"] == []
+    assert env.execute(
+        "SELECT id FROM nums ORDER BY id LIMIT NULL OFFSET 1"
+    )["rows"] == [[2], [3]]
+    assert env.execute(
         "SELECT id FROM nums n WHERE EXISTS (SELECT 1 FROM nums n2 WHERE n2.id = n.id + 1) ORDER BY id"
     )["rows"] == [[1], [2]]
     assert env.execute(
