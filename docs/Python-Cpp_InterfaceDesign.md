@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v3.1（按 2026-12-22 修订关系模型更新） |
+| 文档版本 | v3.2（按 2026-12-22 修订关系模型更新；同步 HTTP 协议审查） |
 | 编写日期 | 2026-12-22 |
 | 定位 | 课程设计：Python 实现数据库系统主体，C++ 只提供高性能底层对象和算法 |
 | SQL 方言 | 以 PostgreSQL 15/16 的常用语法、语义为参照，支持范围见第 2 节；不追求完整兼容 |
@@ -40,7 +40,7 @@ C++ db_hotpath
 | SQL 前端 | 词法、语法、标识符大小写规则、字面量、`$n` 参数、绑定、类型检查、名称解析 |
 | SQL 执行 | 投影、过滤、连接、聚合、分组、去重、排序调用、LIMIT/OFFSET、DML、DDL 等；按计划调用 `TableStore`/`BPlusTreeIndex`/`sort_indices` |
 | 数据字典 | 表名与 `table_id`、列名/类型/可空性/默认值、约束、索引定义、视图定义等；持久化及启动加载 |
-| 事务与调度 | `BEGIN/COMMIT/ROLLBACK` 的管理、何时调用底层 `begin/commit/rollback`、Python 侧全局执行锁 |
+| 事务与调度 | SQL 标准事务语句 `START TRANSACTION`、`COMMIT`、`ROLLBACK` 的管理，何时调用底层 `begin/commit/rollback`，以及 Python 侧全局执行锁 |
 | 数据库语义 | NOT NULL、CHECK、外键、主键/唯一约束（借助唯一索引）、类型/长度/精度检查、SQLSTATE |
 | 应用边界 | 不硬编码学生管理系统表结构或业务规则；它们只是应用团队通过 SQL 建立的对象 |
 | 结果 | 把 RID 找成行、把行组装为结果集、执行 PostgreSQL 风格的类型转换和输出格式 |
@@ -104,7 +104,7 @@ Python 的 SQL 层至少实现以下 PostgreSQL 风格能力；不在清单内�
 - 视图：`CREATE VIEW name AS SELECT ...`、`DROP VIEW name`；视图定义保存在 Python 数据字典，查询时展开为底层 SQL。第一版视图只读，不要求可更新视图。
 - DML：`INSERT ... VALUES`（可多行）、`UPDATE ... SET ... WHERE`、`DELETE ... WHERE`，均支持 `RETURNING`。
 - 查询：`SELECT` 列表和列别名、`WHERE`、`INNER/LEFT JOIN`、`DISTINCT`、`GROUP BY`、`HAVING`、`ORDER BY`（ASC/DESC、NULLS FIRST/LAST）、`LIMIT/OFFSET`、`COUNT/SUM/AVG/MIN/MAX`、基本算术和比较表达式、AND/OR/NOT、`IS [NOT] NULL`、`IN (…)`、简单子查询。
-- 事务命令：`BEGIN`、`COMMIT`、`ROLLBACK`；由 Python 的事务管理器处理，再调用 `Engine.begin/commit/rollback`。
+- 事务命令：SQL 标准的 `START TRANSACTION`、`COMMIT`、`ROLLBACK`；PostgreSQL 还接受 `BEGIN` 作为 `START TRANSACTION` 的别名。文档示例统一写标准语法，由 Python 的事务管理器处理，再调用 `Engine.begin/commit/rollback`。
 - 时间函数：至少支持 `CURRENT_DATE`、`CURRENT_TIMESTAMP`（会话本地时间），用于列默认值；写入 `TIMESTAMP_NTZ` 时取无时区的当前本地墙上时间，写入 `TIMESTAMP` 时带时区。
 - 列名按 PostgreSQL 规则解析；未加引号名字折叠为小写。`SERIAL`/`IDENTITY`、数组、JSON、区间、枚举、自定义函数/类型、窗口函数、递归 CTE、PL/pgSQL、存储过程、触发器和扩展不属于第一版。若课程任务书要求，再由 Python 侧另立功能设计，不修改本热路径接口。
 - PostgreSQL 的线协议、`psql` 直连、完整 `pg_catalog` 不在目标内。Python 对外使用自己的简单协议，协议另行定义。
@@ -123,7 +123,7 @@ Python 的 SQL 层至少实现以下 PostgreSQL 风格能力；不在清单内�
 | `成绩截止时间`、`选课时间`、`退课时间`、`录入时间`、`修改时间`、`提交时间` 等无时区时间 | PostgreSQL 方言使用 `TIMESTAMP WITHOUT TIME ZONE`，绑定到 `TIMESTAMP_NTZ`；比较不做时区换算；`当前时间` 由 Python 的 `CURRENT_TIMESTAMP` 逻辑提供 | 新增 `TIMESTAMP_NTZ` 类型代码与自然时间比较；接口方法不变 |
 | `学制/年级/容量/座位数` 等原逻辑模型中的 `TINYINT/SMALLINT` 数值 | 在 PostgreSQL 方言下以 `SMALLINT/INTEGER` 表达并加非负 CHECK；统一映射到 C++ `INT`，64 位范围，SQL 层校验业务范围 | 无；沿用现有 `INT` |
 | `专业名称、班级、角色名称、权限(资源,操作)` 等唯一性；`用户账号.人员编号` 等 1:1 约束 | Python 数据字典保存唯一键；各唯一键建立一个 `unique=True` 的 B+ 树索引；`NULL` 唯一语义沿用 PostgreSQL | 无新接口，沿用唯一索引的 NULL 规则 |
-| 同一教室或教师在同一星期、节次、周段冲突；模型说明“由应用层事务或触发器校验” | 第一版由 Python 的串行事务执行检查（全局执行锁覆盖 `BEGIN…COMMIT`），不声明 PL/pgSQL 触发器支持；以后如加触发器，也先由 Python 调度 | 无；`db_hotpath` 不新增触发器解析/执行接口 |
+| 同一教室或教师在同一星期、节次、周段冲突；模型说明“由应用层事务或触发器校验” | 第一版由 Python 的串行事务执行检查（全局执行锁覆盖 `START TRANSACTION…COMMIT`），不声明 PL/pgSQL 触发器支持；以后如加触发器，也先由 Python 调度 | 无；`db_hotpath` 不新增触发器解析/执行接口 |
 
 说明：应用团队资料中的 MySQL 8 示例 DDL 只用于表达关系模型，**不是本数据库的 SQL 方言**；落到本系统时按上面映射使用 PostgreSQL 类型和语法。视图本身只在 Python 展开，C++ 不存视图定义，也不会因为视图查询而重复创建基表。
 
@@ -301,7 +301,7 @@ C++ 所有接口失败统一抛 `db_hotpath.HotpathError`。`HotpathError.code` 
 
 ### 10.1 数据字典由 Python 持有
 
-每张表至少记录：`table_id`、SQL 表名、列名和属性（类型、长度/精度、可空、默认值）、主键/唯一约束、外键、CHECK、索引定义和 `index_id`。每个索引记录：`index_id`、所属 `table_id`、键列、是否唯一。视图、触发器（如课程需要）和应用账号也由 Python 保存。C++ 只收到 `table_id`、`index_id`、类型代码序列、`unique` 和实际行/键。
+每张表至少记录：`table_id`、SQL 表名、列名和属性（类型、长度/精度、可空、默认值）、主键/唯一约束、外键、CHECK、索引定义和 `index_id`。每个索引记录：`index_id`、所属 `table_id`、键列、是否唯一。视图和应用账号也由 Python 保存；触发器不属于第一版范围，如以后课程要求再另立设计。C++ 只收到 `table_id`、`index_id`、类型代码序列、`unique` 和实际行/键。
 
 Python 自己的数据字典可以用 JSON 等简单格式持久化，并保证自己的写入原子性；C++ 只持久化行/索引数据和检查物理签名所需的最小元数据。Python 在启动时先读数据字典，再对每个表/索引调用 `open_table`/`open_index`；若数据字典存在而物理对象缺失，应报告一致性错误并按初始化策略处理。数据字典中行的类型必须与 C++ 打开时传入的类型一致。
 
@@ -311,7 +311,7 @@ DDL 的协调规则由 Python 负责：验证、分配 ID、在一个底层事�
 
 1. **SQL 前端**：按 PostgreSQL 子集解析，标识符折叠规则，参数 `$n`，绑定类型；未支持语法返回 `0A000` 或语法错误。
 2. **计划**：单表过滤/投影在 Python 中执行；等值/范围条件有索引时调用 `lookup/prefix_lookup/range` 取 RID，再用 `TableStore.get` 取行；排序和 top-N 调用 `sort_indices`；连接、分组、聚合等暂在 Python 中完成，若以后成为瓶颈可另立增量接口，不得改变本接口语义。
-3. **执行与事务**：Python 事务管理器在用户 `BEGIN` 或隐式语句事务时取全局锁、调用 `Engine.begin()`，执行各 SQL 和索引维护，成功后 `commit()`，异常/回滚时 `rollback()`。SQL 的 `aborted` 状态、保存点语义和自动提交策略属于 Python 层，不要求 C++ 识别。
+3. **执行与事务**：Python 事务管理器在用户执行 `START TRANSACTION` 或隐式语句事务时取全局锁、调用 `Engine.begin()`，执行各 SQL 和索引维护，成功后 `commit()`，异常/回滚时 `rollback()`。SQL 的 `aborted` 状态、保存点语义和自动提交策略属于 Python 层，不要求 C++ 识别。
 4. **约束与索引维护**：NOT NULL/CHECK/外键/类型长度等在 Python 校验；PRIMARY KEY/UNIQUE 通过 `unique` B+ 树索引由 C++ 检查。插入/更新/删除时 Python 对每个相关索引调用对应方法；唯一冲突后必须让整个 SQL 语句（及按 SQL 规则整个事务）回滚，不能留下表写入或部分索引条目。`insert_many` 的调用级原子不代替外层事务回滚。
 5. **查询结果**：RID 还原为行、列别名、类型和 NULL 序列化由 Python 负责；`RETURNING`、聚合、`LIMIT/OFFSET` 使用 Python 结果编码，与 C++ 无关。
 6. **外部服务**：网络协议、会话、连接管理、异常映射、资源限制、关闭流程都由 Python 实现。对外协议不在本接口内。
@@ -339,7 +339,7 @@ Python 联调验收另需覆盖：SQL 解析和 PostgreSQL 方言规则、数据
 
 ## 12. 本版明确不做和后续增量
 
-- C++ 不实现 SQL 解析/计划/执行器、会话、认证、权限、数据字典、SQLSTATE、触发器调度、通用约束执行或网络协议；这些都在 Python。
+- C++ 不实现 SQL 解析/计划/执行器、会话、认证、权限、数据字典、SQLSTATE、通用约束执行或网络协议；这些由 Python 层负责。触发器属于第一版范围外；若以后增加，也不把触发器执行下放到 C++ 热路径接口。
 - C++ 第一版不实现并发事务、MVCC、死锁检测、保存点、备份恢复管理接口、查询优化器、临时表/游标或分布式功能。并发由 Python 全局锁串行化。
 - B+ 树第一版固定升序、NULLS LAST，支持唯一/非唯一、前缀与区间；不要求倒序索引或自定义 collation。缓存大小、页大小、树节点顺序、写盘格式由 C++ 决定。
 - `sort_indices` 第一版只排序调用方已在内存中提供的键数组；外部归并排序、连接/聚合算子、哈希表等如果后续成为性能热点，可按相同风格增量增加，不破坏 API v1。
