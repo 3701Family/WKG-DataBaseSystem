@@ -11,6 +11,7 @@ from db_service.protocol import schemas
 from db_service.result.encoder import encode_result
 from db_service.session.tx_state import TxState
 from db_service.sql.lexer import split_statements, split_statements_reporting
+from db_service.security.privileges import Principal
 
 _logger = logging.getLogger("db_service.dispatcher")
 
@@ -78,7 +79,13 @@ class Dispatcher:
             client_name = schemas.validate_create_session(body)
         except ProtocolError as exc:
             raise self.invalid_request(exc.message) from None
-        session = self.sessions.create(client_name)
+        session = self.sessions.create(
+            client_name,
+            current_user="wkg_admin",
+            roles=["wkg_admin"],
+            principal=Principal("wkg_admin", frozenset({"wkg_admin"}), True),
+            authenticated=False,
+        )
         return {
             "session_id": session.session_id,
             "protocol_version": codes.PROTOCOL_VERSION,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Union
 
@@ -22,6 +22,13 @@ class Config:
     max_rows: int = 10_000
     default_max_rows: int = 1_000
     log_level: str = "INFO"
+    bootstrap_admin_username: str | None = None
+    bootstrap_admin_password: str | None = None
+    enable_v1_legacy: bool = False
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    column_keys: dict[str, str] = field(default_factory=dict)
+    storage_encryption_required: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host:
@@ -46,6 +53,20 @@ class Config:
             raise ValueError("default_max_rows must not exceed max_rows")
         if not isinstance(self.log_level, str):
             raise ValueError("log_level must be a string")
+        if (self.bootstrap_admin_username is None) != (
+            self.bootstrap_admin_password is None
+        ):
+            raise ValueError(
+                "bootstrap_admin_username and bootstrap_admin_password must be set together"
+            )
+        if self.bootstrap_admin_username is not None and not self.bootstrap_admin_username:
+            raise ValueError("bootstrap_admin_username must not be empty")
+        if self.bootstrap_admin_password is not None and not self.bootstrap_admin_password:
+            raise ValueError("bootstrap_admin_password must not be empty")
+        if (self.tls_cert_file is None) != (self.tls_key_file is None):
+            raise ValueError("tls_cert_file and tls_key_file must be set together")
+        if not isinstance(self.column_keys, dict):
+            raise ValueError("column_keys must be a dict of name -> base64 key")
 
     def limits_payload(self) -> dict:
         return {
