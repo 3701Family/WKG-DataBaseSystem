@@ -34,11 +34,11 @@ _INT64_MAX = 2**63 - 1
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _TS_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})"
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
     r"(?:\.(\d{1,6}))?([Zz]|[+-]\d{2}:\d{2})$"
 )
 _NTZ_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})"
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
     r"(?:\.(\d{1,6}))?$"
 )
 
@@ -161,7 +161,10 @@ def format_decimal(value: Decimal) -> str:
 
 def format_timestamp_utc(value: datetime) -> str:
     normalized = value.astimezone(timezone.utc)
-    base = normalized.strftime("%Y-%m-%dT%H:%M:%S")
+    base = (
+        f"{normalized.year:04d}-{normalized.month:02d}-{normalized.day:02d}"
+        f"T{normalized.hour:02d}:{normalized.minute:02d}:{normalized.second:02d}"
+    )
     if normalized.microsecond:
         fraction = f"{normalized.microsecond:06d}".rstrip("0")
         return f"{base}.{fraction}Z"
@@ -169,7 +172,10 @@ def format_timestamp_utc(value: datetime) -> str:
 
 
 def format_timestamp_naive(value: datetime) -> str:
-    base = value.strftime("%Y-%m-%dT%H:%M:%S")
+    base = (
+        f"{value.year:04d}-{value.month:02d}-{value.day:02d}"
+        f"T{value.hour:02d}:{value.minute:02d}:{value.second:02d}"
+    )
     if value.microsecond:
         fraction = f"{value.microsecond:06d}".rstrip("0")
         return f"{base}.{fraction}"
