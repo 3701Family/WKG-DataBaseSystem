@@ -7,24 +7,50 @@
 #include <string>
 #include <vector>
 
+#include "index/bplus_tree.hpp"
 #include "storage/table.hpp"
 
 namespace db_hotpath {
 
 class DirectoryLock;
+class BPlusTreeIndex;
+struct IndexData;
 
 enum class UndoKind {
     ERASE_ROW,
     RESTORE_ROW,
     CREATE_TABLE,
     DROP_TABLE,
+    ERASE_INDEX_ENTRY,
+    RESTORE_INDEX_ENTRY,
+    CREATE_INDEX,
+    DROP_INDEX,
 };
 
 struct UndoRecord {
     UndoKind kind = UndoKind::ERASE_ROW;
     std::shared_ptr<TableData> table;
+    std::shared_ptr<IndexData> index;
     std::int64_t rid = 0;
     Row row;
+    Key key;
+};
+
+// IndexData owns the ordered map for one physical index.  Like TableData it
+// uses a generation token so rollback can restore the object without reviving
+// handles invalidated by drop_index().
+struct IndexData {
+    IndexData(std::int64_t id, std::vector<TypeCode> types, bool is_unique)
+        : index_id(id),
+          key_types(std::move(types)),
+          unique(is_unique),
+          tree(key_types) {}
+
+    std::int64_t index_id = 0;
+    std::vector<TypeCode> key_types;
+    bool unique = false;
+    BPlusTree tree;
+    std::uint64_t generation = 1;
 };
 
 // Engine owns the data directory, the transaction undo log and all committed
@@ -60,6 +86,14 @@ public:
     void drop_table(std::int64_t table_id);
     [[nodiscard]] std::vector<std::int64_t> list_table_ids() const;
 
+    [[nodiscard]] std::shared_ptr<BPlusTreeIndex> create_index(
+        std::int64_t index_id, std::vector<TypeCode> key_types, bool unique);
+    [[nodiscard]] std::shared_ptr<BPlusTreeIndex> open_index(
+        std::int64_t index_id, const std::vector<TypeCode>& key_types,
+        bool unique) const;
+    void drop_index(std::int64_t index_id);
+    [[nodiscard]] std::vector<std::int64_t> list_index_ids() const;
+
     // Invalidates every Engine and handle and releases the directory lock.
     // Safe to call repeatedly and from destructors.
     void shutdown_noexcept() noexcept;
@@ -74,6 +108,7 @@ public:
     std::filesystem::path directory;
     std::unique_ptr<DirectoryLock> lock;
     std::map<std::int64_t, std::shared_ptr<TableData>> tables;
+    std::map<std::int64_t, std::shared_ptr<IndexData>> indexes;
     std::vector<UndoRecord> undo;
     bool closed_ = false;
     bool active_tx_ = false;

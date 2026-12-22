@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "core/errors.hpp"
+#include "python/index_bindings.hpp"
 #include "python/python_convert.hpp"
 #include "python/storage_bindings.hpp"
 #include "sorting/sort.hpp"
@@ -149,6 +150,7 @@ PYBIND11_MODULE(db_hotpath, module) {
     pyconv::initialize();
     register_error_type(module);
     bindings::bind_storage(module);
+    bindings::bind_index(module);
 
     py::class_<SortField>(module, "SortField",
                           "One ORDER BY key: direction and NULL placement")

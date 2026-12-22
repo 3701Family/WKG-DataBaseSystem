@@ -14,6 +14,7 @@
 #include "core/errors.hpp"
 #include "python/python_convert.hpp"
 #include "storage/engine.hpp"
+#include "storage/index_store.hpp"
 #include "storage/table.hpp"
 
 namespace db_hotpath::bindings {
@@ -111,6 +112,45 @@ void bind_engine(py::module_& module) {
         .def("list_table_ids",
              [](const Engine& engine) {
                  return ids_to_tuple(engine.list_table_ids());
+             })
+        .def("create_index",
+             [](Engine& engine, py::object id_object,
+                py::sequence key_type_objects, bool unique) {
+                 engine.ensure_open();
+                 engine.ensure_active();
+                 const std::int64_t index_id =
+                     pyconv::parse_id(id_object, "index_id");
+                 auto key_types =
+                     pyconv::parse_type_codes(key_type_objects);
+                 return engine.create_index(index_id, std::move(key_types),
+                                            unique);
+             },
+             py::arg("index_id"), py::arg("key_types"), py::kw_only(),
+             py::arg("unique") = false)
+        .def("open_index",
+             [](Engine& engine, py::object id_object,
+                py::sequence key_type_objects, bool unique) {
+                 engine.ensure_open();
+                 const std::int64_t index_id =
+                     pyconv::parse_id(id_object, "index_id");
+                 const auto key_types =
+                     pyconv::parse_type_codes(key_type_objects);
+                 return engine.open_index(index_id, key_types, unique);
+             },
+             py::arg("index_id"), py::arg("key_types"), py::kw_only(),
+             py::arg("unique") = false)
+        .def("drop_index",
+             [](Engine& engine, py::object id_object) {
+                 engine.ensure_open();
+                 engine.ensure_active();
+                 const std::int64_t index_id =
+                     pyconv::parse_id(id_object, "index_id");
+                 engine.drop_index(index_id);
+             },
+             py::arg("index_id"))
+        .def("list_index_ids",
+             [](const Engine& engine) {
+                 return ids_to_tuple(engine.list_index_ids());
              });
 }
 

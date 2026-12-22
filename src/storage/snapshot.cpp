@@ -30,7 +30,7 @@ namespace {
 
 constexpr std::array<std::uint8_t, 8> kMagic = {'D', 'B', 'H', 'P',
                                                 'A', 'T', 'H', '1'};
-constexpr std::uint32_t kFormatVersion = 1;
+constexpr std::uint32_t kFormatVersion = 2;
 constexpr const char* kSnapshotName = "hotpath.snapshot";
 constexpr const char* kTemporarySnapshotName = "hotpath.snapshot.tmp";
 constexpr const char* kLockName = "hotpath.lock";
@@ -39,6 +39,15 @@ constexpr std::uint64_t kMaxRidPlusOne =
 
 [[noreturn]] void corrupt_snapshot() {
     fail("INTERNAL_ERROR", "stored database snapshot is corrupt");
+}
+
+bool all_non_null(const Key& key) {
+    for (const Value& value : key) {
+        if (is_null(value)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string system_error_text(
@@ -571,6 +580,7 @@ void load_snapshot(Engine& engine) {
         corrupt_snapshot();
     }
     std::map<std::int64_t, std::shared_ptr<TableData>> loaded_tables;
+    std::map<std::int64_t, std::shared_ptr<IndexData>> loaded_indexes;
     try {
         for (std::uint32_t table_index = 0; table_index < table_count;
              ++table_index) {
@@ -625,6 +635,64 @@ void load_snapshot(Engine& engine) {
                 corrupt_snapshot();
             }
         }
+        const std::uint32_t index_count = reader.u32();
+        if (index_count > reader.remaining()) {
+            corrupt_snapshot();
+        }
+        for (std::uint32_t index_number = 0; index_number < index_count;
+             ++index_number) {
+            const std::int64_t index_id = reader.i64();
+            if (index_id <= 0) {
+                corrupt_snapshot();
+            }
+            const std::uint8_t unique_byte = reader.u8();
+            if (unique_byte > 1) {
+                corrupt_snapshot();
+            }
+            const std::uint32_t key_count = reader.u32();
+            if (key_count == 0 || key_count > reader.remaining()) {
+                corrupt_snapshot();
+            }
+            std::vector<TypeCode> key_types;
+            key_types.reserve(key_count);
+            for (std::uint32_t column = 0; column < key_count; ++column) {
+                const std::uint8_t type = reader.u8();
+                if (type > static_cast<std::uint8_t>(TypeCode::BYTES)) {
+                    corrupt_snapshot();
+                }
+                key_types.push_back(static_cast<TypeCode>(type));
+            }
+            auto index = std::make_shared<IndexData>(
+                index_id, std::move(key_types), unique_byte == 1);
+            const std::uint64_t entry_count = reader.count(
+                static_cast<std::uint64_t>(sizeof(std::int64_t)) + key_count);
+            for (std::uint64_t entry_number = 0; entry_number < entry_count;
+                 ++entry_number) {
+                Key key;
+                key.reserve(key_count);
+                for (std::uint32_t column = 0; column < key_count; ++column) {
+                    key.push_back(
+                        read_value(reader, index->key_types[column]));
+                }
+                const std::int64_t rid = reader.i64();
+                if (rid <= 0) {
+                    corrupt_snapshot();
+                }
+                if (!index->tree.insert(key, rid)) {
+                    corrupt_snapshot();
+                }
+                if (index->unique && all_non_null(key) &&
+                    index->tree.lookup(key, 2).size() > 1) {
+                    corrupt_snapshot();
+                }
+            }
+            if (index->tree.size() != entry_count) {
+                corrupt_snapshot();
+            }
+            if (!loaded_indexes.emplace(index_id, std::move(index)).second) {
+                corrupt_snapshot();
+            }
+        }
     } catch (const std::bad_alloc&) {
         fail("RESOURCE_EXHAUSTED",
              "not enough memory to load the database snapshot");
@@ -634,8 +702,10 @@ void load_snapshot(Engine& engine) {
     }
 
     engine.tables = std::move(loaded_tables);
+    engine.indexes = std::move(loaded_indexes);
     engine.undo.clear();
     engine.active_tx_ = false;
+    engine.rid_highwater_dirty_ = false;
 }
 
 void write_snapshot(const Engine& engine) {
@@ -659,6 +729,32 @@ void write_snapshot(const Engine& engine) {
             for (std::size_t column = 0; column < row.size(); ++column) {
                 write_value(writer, row[column], table->column_types[column]);
             }
+        }
+    }
+    if (engine.indexes.size() > UINT32_MAX) {
+        fail("RESOURCE_EXHAUSTED", "too many indexes to persist");
+    }
+    writer.u32(static_cast<std::uint32_t>(engine.indexes.size()));
+    for (const auto& [index_id, index] : engine.indexes) {
+        writer.i64(index_id);
+        writer.u8(index->unique ? 1 : 0);
+        writer.u32(static_cast<std::uint32_t>(index->key_types.size()));
+        for (const TypeCode type : index->key_types) {
+            writer.u8(static_cast<std::uint8_t>(type));
+        }
+        writer.u64(static_cast<std::uint64_t>(index->tree.size()));
+        std::uint64_t written = 0;
+        index->tree.for_each_entry([&](const IndexEntry& entry) {
+            for (std::size_t column = 0; column < entry.key.size(); ++column) {
+                write_value(writer, entry.key[column],
+                            index->key_types[column]);
+            }
+            writer.i64(entry.rid);
+            ++written;
+        });
+        if (written != index->tree.size()) {
+            fail("INTERNAL_ERROR",
+                 "index entry count changed while writing snapshot");
         }
     }
     const std::uint64_t checksum =

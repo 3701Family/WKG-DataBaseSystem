@@ -191,3 +191,33 @@ def test_randomized_reference_order_full_and_top_n():
     assert sort_indices(keys, fields) == expected
     for limit in (0, 1, 2, 7, 50, 249, 250, 251):
         assert sort_indices(keys, fields, limit=limit) == expected[:limit]
+
+
+def test_sort_indices_can_run_concurrently_from_python_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def worker(seed):
+        rng = random.Random(seed)
+        keys = [
+            (rng.randrange(-20, 21), rng.choice("abcdefgh"), rng.randrange(10))
+            for _ in range(2500)
+        ]
+        fields = [SortField(), SortField(descending=True), SortField(False, True)]
+        expected = tuple(
+            sorted(
+                range(len(keys)),
+                key=lambda i: (
+                    keys[i][0],
+                    -ord(keys[i][1]),
+                    keys[i][2],
+                    i,
+                ),
+            )
+        )
+        for limit in (None, 0, 1, 17, 1000):
+            actual = sort_indices(keys, fields, limit=limit)
+            assert actual == (expected if limit is None else expected[:limit])
+        return len(keys)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(worker, (1, 2, 3, 4))) == [2500] * 4

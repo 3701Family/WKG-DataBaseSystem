@@ -409,6 +409,52 @@ def test_commit_with_no_mutations_and_uncommitted_close(db_dir):
     reopened.close()
 
 
+def test_rollback_and_close_write_failures_are_terminal(db_dir):
+    engine = Engine.open(db_dir)
+    engine.begin()
+    table = engine.create_table(1, ["INT"])
+    table.insert((1,))
+    engine.commit()
+
+    # Rollback writes the committed snapshot again when a transaction has
+    # advanced a table's RID high-water mark.  If that write fails, rollback
+    # must terminal-close the engine and release the directory lock.
+    blocker = Path(db_dir) / "hotpath.snapshot.tmp"
+    blocker.mkdir()
+    engine.begin()
+    table.insert((2,))
+    error = assert_error("IO_ERROR", engine.rollback)
+    assert "rollback failed" in error.message
+    assert engine.is_closed is True
+    assert engine.in_transaction is False
+    assert table.is_closed is True
+    assert_error("CLOSED", engine.rollback)
+    engine.close()
+    if blocker.exists():
+        blocker.rmdir()
+
+    second = Engine.open(db_dir)
+    second.begin()
+    second_table = second.open_table(1, ["INT"])
+    assert second_table.scan() == ((1, (1,)),)
+    blocker.mkdir()
+    second_table.insert((3,))
+    error = assert_error("IO_ERROR", second.close)
+    assert "rollback failed" in error.message
+    assert second.is_closed is True
+    assert second.in_transaction is False
+    assert second_table.is_closed is True
+    second.close()
+    if blocker.exists():
+        blocker.rmdir()
+
+    third = Engine.open(db_dir)
+    third.begin()
+    assert third.open_table(1, ["INT"]).scan() == ((1, (1,)),)
+    third.rollback()
+    third.close()
+
+
 def test_large_batch_and_many_lookups(db_dir):
     engine = Engine.open(db_dir)
     engine.begin()
