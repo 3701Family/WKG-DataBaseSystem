@@ -2917,23 +2917,30 @@ class SqlExecutor:
         if action == "drop_constraint":
             name = stmt.constraint_name or ""
             found = False
+            before = len(draft.checks)
+            draft.checks = [c for c in draft.checks if c.name != name]
+            found = len(draft.checks) != before
             before = len(draft.uniques)
             draft.uniques = [u for u in draft.uniques if u.name != name]
-            found = len(draft.uniques) != before
+            found = found or len(draft.uniques) != before
             before = len(draft.foreign_keys)
             draft.foreign_keys = [f for f in draft.foreign_keys if f.name != name]
             found = found or len(draft.foreign_keys) != before
+            dropped_indexes = []
             for idx in list(new_catalog.indexes_for_table(draft.table_id)):
                 if idx.constraint in ("primary_key", "unique") and idx.constraint_name == name:
                     if idx.constraint == "primary_key":
                         draft.primary_key = []
                     del new_catalog.indexes[idx.name]
+                    dropped_indexes.append(idx)
                     found = True
             if not found:
                 if stmt.if_exists:
                     return _command_result()
                 raise SqlError(sql_errors.UNDEFINED_OBJECT, f'constraint "{name}" does not exist')
             persist_catalog(self.gateway, new_catalog)
+            for idx in dropped_indexes:
+                self.gateway.drop_index(idx.index_id)
             self.catalog.replace(new_catalog)
             return _command_result()
         if action == "add_constraint":
