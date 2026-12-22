@@ -180,6 +180,7 @@ class InsertStmt:
     rows: list[list[Any]]
     alias: str | None = None
     returning: list[SelectItem] | None = None
+    default_values: bool = False
 
 
 @dataclass
