@@ -1325,6 +1325,78 @@ class SqlExecutor:
                 return True
         return False
 
+    def _referencing_rows(
+        self, child: TableDef, fk: ForeignKeyDef, key_values: tuple
+    ) -> list[tuple[int, tuple]]:
+        column_indices = [child.column_index(name) for name in fk.columns]
+        matches = []
+        for rid, row in self.gateway.table_scan(
+            child.table_id, child.column_types, after_rid=None, limit=None
+        ):
+            current = tuple(row[i] for i in column_indices)
+            if any(value is None for value in current):
+                continue
+            if current == key_values:
+                matches.append((rid, row))
+        return matches
+
+    def _apply_fk_update(
+        self, child: TableDef, fk: ForeignKeyDef, rows: list[tuple[int, tuple]],
+        action: str, parent_key: tuple | None, new_key: tuple | None = None,
+    ) -> None:
+        indexes = self.catalog.indexes_for_table(child.table_id)
+        for rid, old_row in rows:
+            new_values = list(old_row)
+            for position, column_name in enumerate(fk.columns):
+                index = child.column_index(column_name)
+                if action == "CASCADE" and new_key is not None:
+                    new_values[index] = new_key[position]
+                elif action == "SET NULL":
+                    new_values[index] = None
+                elif action == "SET DEFAULT":
+                    column = child.columns[index]
+                    if column.default_sql is None:
+                        new_values[index] = None
+                    else:
+                        binder = Binder(self.catalog, [], self.context)
+                        bound = binder.bind_expression(
+                            parse_expression(tokenize(column.default_sql)),
+                            scope=Scope([]),
+                            expected=sql_type_from_column(column),
+                            allow_aggregate=False,
+                            allow_columns=False,
+                        )
+                        new_values[index] = self._eval(bound, EvalEnv((), None))
+            new_row = normalize_and_check_row(child, tuple(new_values))
+            if not self.gateway.table_update(child.table_id, child.column_types, rid, new_row):
+                raise RuntimeError(f"row {rid} disappeared during foreign-key action")
+            self.index_maintainer.update_row(child, indexes, rid, old_row, new_row)
+
+    def _delete_referencing_rows(self, child: TableDef, rows: list[tuple[int, tuple]], depth: int = 0) -> None:
+        if depth > 16:
+            raise SqlError(sql_errors.PROGRAM_LIMIT_EXCEEDED, "foreign key cascade depth exceeded")
+        indexes = self.catalog.indexes_for_table(child.table_id)
+        for rid, old_row in rows:
+            for grandchild, fk in referencing_foreign_keys(self.catalog, child.name):
+                if grandchild.name == child.name:
+                    continue
+                indices = [child.column_index(name) for name in fk.ref_columns]
+                key = tuple(old_row[i] for i in indices)
+                if any(value is None for value in key):
+                    continue
+                found = self._referencing_rows(grandchild, fk, key)
+                if not found:
+                    continue
+                action = fk.on_delete.upper()
+                if action == "CASCADE":
+                    self._delete_referencing_rows(grandchild, found, depth + 1)
+                elif action in ("SET NULL", "SET DEFAULT"):
+                    self._apply_fk_update(grandchild, fk, found, action, key)
+                else:
+                    raise self._inbound_violation("delete", child, grandchild, fk)
+            self.index_maintainer.delete_row(child, indexes, rid, old_row)
+            self.gateway.table_delete(child.table_id, child.column_types, rid)
+
     def _validate_outgoing_fks(
         self, table: TableDef, rows: list[tuple]
     ) -> None:
@@ -1587,10 +1659,18 @@ class SqlExecutor:
                         continue
                     if any(value is None for value in old_key):
                         continue
-                    if self._has_referencing_rows(child, fk, old_key):
-                        raise self._inbound_violation(
-                            "update", table, child, fk
-                        )
+                    if child.name == table.name:
+                        continue
+                    found = self._referencing_rows(child, fk, old_key)
+                    if not found:
+                        continue
+                    action = fk.on_update.upper()
+                    if action == "CASCADE":
+                        self._apply_fk_update(child, fk, found, action, old_key, new_key)
+                    elif action in ("SET NULL", "SET DEFAULT"):
+                        self._apply_fk_update(child, fk, found, action, old_key)
+                    else:
+                        raise self._inbound_violation("update", table, child, fk)
 
         if returning_projection is not None:
             rows_out = [
@@ -1636,6 +1716,23 @@ class SqlExecutor:
             triggered = self._fire_row_triggers(table, "BEFORE", "DELETE", old_row, None)
             if triggered is None:
                 continue
+            for child, fk in referencing_foreign_keys(self.catalog, table.name):
+                if child.name == table.name:
+                    continue
+                parent_indices = [table.column_index(name) for name in fk.ref_columns]
+                key = tuple(old_row[i] for i in parent_indices)
+                if any(value is None for value in key):
+                    continue
+                found = self._referencing_rows(child, fk, key)
+                if not found:
+                    continue
+                action = fk.on_delete.upper()
+                if action == "CASCADE":
+                    self._delete_referencing_rows(child, found)
+                elif action in ("SET NULL", "SET DEFAULT"):
+                    self._apply_fk_update(child, fk, found, action, key)
+                else:
+                    raise self._inbound_violation("delete", table, child, fk)
             self.index_maintainer.delete_row(table, indexes, rid, old_row)
             if not self.gateway.table_delete(
                 table.table_id, table.column_types, rid
@@ -1782,7 +1879,7 @@ class SqlExecutor:
         if inline_primary:
             primary_defs.append(inline_primary)
         unique_specs: list[tuple[str | None, list[str]]] = []
-        fk_specs: list[tuple[str | None, list[str], str, list[str] | None]] = []
+        fk_specs: list[tuple[str | None, list[str], str, list[str] | None, str, str]] = []
         check_specs: list[tuple[str | None, str | None]] = []
         for spec in stmt.columns:
             for constraint in spec.constraints:
@@ -1799,6 +1896,8 @@ class SqlExecutor:
                             [spec.name],
                             constraint.ref_table or "",
                             constraint.ref_columns,
+                            getattr(constraint, "on_delete", "NO ACTION"),
+                            getattr(constraint, "on_update", "NO ACTION"),
                         )
                     )
         for constraint in stmt.table_constraints:
@@ -1817,6 +1916,8 @@ class SqlExecutor:
                         None
                         if constraint.ref_columns is None
                         else list(constraint.ref_columns),
+                        constraint.on_delete,
+                        constraint.on_update,
                     )
                 )
         if len(primary_defs) > 1:
@@ -1914,7 +2015,7 @@ class SqlExecutor:
             )
 
         constraint_names: set[str] = set()
-        for explicit_name, cols, ref_table_name, ref_columns in fk_specs:
+        for explicit_name, cols, ref_table_name, ref_columns, on_delete, on_update in fk_specs:
             if not cols:
                 raise SqlError(
                     sql_errors.INVALID_TABLE_DEFINITION,
@@ -1983,6 +2084,8 @@ class SqlExecutor:
                     columns=list(cols),
                     ref_table=ref_table.name,
                     ref_columns=list(ref_columns),
+                    on_delete=on_delete,
+                    on_update=on_update,
                 )
             )
 
