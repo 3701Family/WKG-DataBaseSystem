@@ -37,8 +37,11 @@ from db_service.sql.nodes import (
     UnaryOp,
 )
 from db_service.sql.parser import parse_select
+from db_service.security.privileges import PrivilegeChecker
+from db_service.sql.context import ExecutionContext
 from db_service.sql.type_system import (
     BOOL_TYPE,
+    BYTES_TYPE,
     DATE_TYPE,
     TIMESTAMP_NTZ_TYPE,
     TIMESTAMP_TYPE,
@@ -148,6 +151,13 @@ class BoundCast:
 @dataclass(frozen=True)
 class BoundCurrentDate:
     type: SqlType = DATE_TYPE
+
+
+@dataclass(frozen=True)
+class BoundSpecialFunc:
+    name: str
+    args: tuple[Any, ...]
+    type: SqlType
 
 
 @dataclass(frozen=True)
@@ -410,9 +420,45 @@ def contains_aggregate(expr: Any) -> bool:
 # Binder
 # ---------------------------------------------------------------------------
 class Binder:
-    def __init__(self, catalog: Catalog, params: list[Any] | None = None) -> None:
+    def __init__(
+        self,
+        catalog: Catalog,
+        params: list[Any] | None = None,
+        context: ExecutionContext | None = None,
+    ) -> None:
         self.catalog = catalog
         self.params = list(params or [])
+        self.context = context
+        self.privileges = PrivilegeChecker(catalog)
+
+    def _search_path(self) -> tuple[str, ...]:
+        if self.context is None:
+            return ("public",)
+        return tuple(self.context.search_path)
+
+    def resolve_relation(self, name: str) -> str | None:
+        return self.catalog.resolve_relation(name, self._search_path())
+
+    def require_privilege(
+        self,
+        privilege: str,
+        object_type: str,
+        name: str,
+        owner: str | None = None,
+    ) -> None:
+        if self.context is None:
+            return
+        if not self.privileges.has_privilege(
+            self.context.principal,
+            privilege,
+            object_type,
+            name,
+            owner=owner,
+        ):
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                f'permission denied for {object_type} "{name}"',
+            )
 
     # -- select --------------------------------------------------------
     def bind_select(
@@ -518,6 +564,37 @@ class Binder:
             if name == "current_date":
                 self._require_no_args(ast)
                 return self._apply_expected(BoundCurrentDate(), expected)
+            if name in ("nextval", "currval"):
+                if ast.star or len(ast.args) != 1 or ast.distinct:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_FUNCTION,
+                        f"function {name} takes one text argument",
+                    )
+                arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc(name, (arg,), int_type(64))
+            if name in ("encrypt", "decrypt"):
+                if ast.star or len(ast.args) != 2 or ast.distinct:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_FUNCTION,
+                        f"function {name} takes two arguments",
+                    )
+                key_arg = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=text_type(), allow_columns=allow_columns,
+                )
+                second_type = text_type() if name == "encrypt" else BYTES_TYPE
+                value_arg = self._bind_expr(
+                    ast.args[1], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=second_type, allow_columns=allow_columns,
+                )
+                result_type = BYTES_TYPE if name == "encrypt" else text_type()
+                return BoundSpecialFunc(name, (key_arg, value_arg), result_type)
             if name in _AGGREGATE_NAMES:
                 return self._bind_aggregate(
                     ast,
@@ -1403,16 +1480,18 @@ class _SelectBuilder:
         from db_service.sql.nodes import JoinExpr, SubqueryRef, TableRef
 
         if isinstance(item, TableRef):
-            kind = self.binder.catalog.relation_kind(item.name)
-            if kind is None:
+            resolved = self.binder.resolve_relation(item.name)
+            kind = self.binder.catalog.relation_kind(resolved) if resolved is not None else None
+            if resolved is None or kind is None:
                 raise SqlError(
                     sql_errors.UNDEFINED_TABLE,
                     f'relation "{item.name}" does not exist',
                 )
-            alias = item.alias or item.name
+            alias = item.alias or resolved.split(".")[-1]
             self._claim_alias(alias)
             if kind == "table":
-                table = self.binder.catalog.tables[item.name]
+                table = self.binder.catalog.tables[resolved]
+                self.binder.require_privilege("SELECT", "table", resolved, table.owner)
                 columns = [
                     ScopeColumn(
                         alias,
@@ -1423,7 +1502,9 @@ class _SelectBuilder:
                     for idx, column in enumerate(table.columns)
                 ]
                 return ScanSource(table, alias), columns
-            plan = self.binder.expand_view(item.name, self.view_stack)
+            view = self.binder.catalog.views[resolved]
+            self.binder.require_privilege("SELECT", "table", resolved, view.owner)
+            plan = self.binder.expand_view(resolved, self.view_stack)
             columns = [
                 ScopeColumn(alias, out.name, plan.output_types[i], offset + i)
                 for i, out in enumerate(plan.output_columns)
