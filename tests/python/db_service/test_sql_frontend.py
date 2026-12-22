@@ -153,9 +153,10 @@ def test_parse_errors():
     with pytest.raises(SqlError) as exc:
         parse_statement(tokenize("SELECT FROM"))
     assert exc.value.sqlstate == "42601"
-    with pytest.raises(SqlError) as exc:
-        parse_statement(tokenize("SELECT * FROM a RIGHT JOIN b ON a.id = b.id"))
-    assert exc.value.sqlstate == "0A000"
+    right_join = parse_statement(
+        tokenize("SELECT * FROM a RIGHT JOIN b ON a.id = b.id FOR UPDATE")
+    )
+    assert right_join.for_update is True
     with pytest.raises(SqlError) as exc:
         parse_statement(tokenize("UPDATE t SET a = 1, WHERE id = 1"))
     assert exc.value.sqlstate == "42601"

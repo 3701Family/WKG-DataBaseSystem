@@ -267,6 +267,7 @@ class BoundSelect:
     offset: Any | None = None
     grouped: bool = False
     output_columns: list[OutputColumn] = field(default_factory=list)
+    for_update: bool = False
     output_types: list[SqlType] = field(default_factory=list)
 
 
@@ -1487,6 +1488,7 @@ class _SelectBuilder:
             grouped=grouped,
             output_columns=output_columns,
             output_types=output_types,
+            for_update=getattr(stmt, "for_update", False),
         )
 
     def _bind_limit(self, ast):

@@ -804,8 +804,12 @@ class Parser:
             if self.match_kw("fetch"):
                 raise _unsupported("FETCH FIRST is not supported in v1")
             break
-        if self.is_kw("for"):
-            raise _unsupported("row locking clauses are not supported in v1")
+        for_update = False
+        if self.match_kw("for"):
+            if self.match_kw("update"):
+                for_update = True
+            else:
+                raise _unsupported("only FOR UPDATE row locking is supported")
         if self.is_kw("union") or self.is_kw("intersect") or self.is_kw("except"):
             raise _unsupported("set operations are not supported in v1")
         if self.is_kw("into"):
@@ -820,6 +824,7 @@ class Parser:
             limit=limit,
             offset=offset,
             distinct=distinct,
+            for_update=for_update,
         )
 
     def parse_select_list(self) -> list[SelectItem]:
@@ -881,11 +886,17 @@ class Parser:
                 self.match_kw("outer")
                 self.expect_kw("join")
                 kind = "left"
+            elif self.match_kw("right"):
+                self.match_kw("outer")
+                self.expect_kw("join")
+                kind = "right"
+            elif self.match_kw("full"):
+                self.match_kw("outer")
+                self.expect_kw("join")
+                kind = "full"
             elif self.match_kw("cross"):
                 self.expect_kw("join")
                 kind = "cross"
-            elif self.is_kw("right") or self.is_kw("full"):
-                raise _unsupported("RIGHT/FULL OUTER JOIN is not supported in v1")
             elif self.is_kw("natural"):
                 raise _unsupported("NATURAL JOIN is not supported in v1")
             else:
@@ -1740,6 +1751,13 @@ class Parser:
                     parts.append(self._parse_any_word().lower())
                 return SetStmt(name="transaction_isolation", value=" ".join(parts), transaction=True, local=local)
             raise _syntax("expected READ ONLY/WRITE or ISOLATION LEVEL", self.current())
+        if self.match_kw("role"):
+            if self.match_kw("none"):
+                role_value = None
+            else:
+                role_value = self._parse_any_word()
+            self._finish()
+            return SetStmt(name="role", value=role_value, local=local)
         name = self._parse_any_word().lower()
         if not self.match_op("=") and not self.match_kw("to"):
             raise _syntax("expected TO or =", self.current())

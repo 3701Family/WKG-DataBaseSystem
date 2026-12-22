@@ -181,3 +181,38 @@ def test_v2_column_privileges(v2):
     assert status == 200 and result["affected_rows"] == 1
     status, error = client.execute(carol, "UPDATE cp SET a = 2")
     assert status == 400 and error["error"]["sqlstate"] == "42501"
+
+
+def test_v2_set_role_and_outer_joins(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE ROLE joiner")[0] == 200
+    assert client.execute(admin, "CREATE USER dave PASSWORD 'dave-pw'")[0] == 200
+    assert client.execute(admin, "GRANT joiner TO dave")[0] == 200
+    dave = client.login("dave", "dave-pw")[1]["session_id"]
+    assert client.execute(dave, "SET ROLE joiner")[0] == 200
+    assert client.execute(dave, "SELECT CURRENT_USER")[1]["rows"] == [["joiner"]]
+    assert client.execute(dave, "RESET ROLE")[0] == 200
+    assert client.execute(dave, "SELECT CURRENT_USER")[1]["rows"] == [["dave"]]
+    status, error = client.execute(dave, "SET ROLE wkg_admin")
+    assert status == 400 and error["error"]["sqlstate"] == "42501"
+
+    for sql in (
+        "CREATE TABLE jl (id INT, l TEXT)",
+        "CREATE TABLE jr (id INT, r TEXT)",
+        "INSERT INTO jl VALUES (1, 'L1')",
+        "INSERT INTO jr VALUES (1, 'R1'), (2, 'R2')",
+    ):
+        assert client.execute(admin, sql)[0] == 200
+    status, result = client.execute(
+        admin,
+        "SELECT jl.l, jr.r FROM jl RIGHT JOIN jr ON jl.id = jr.id ORDER BY jr.id",
+    )
+    assert status == 200
+    assert result["rows"] == [["L1", "R1"], [None, "R2"]]
+    status, result = client.execute(
+        admin,
+        "SELECT jl.id, jr.id FROM jl FULL JOIN jr ON jl.id = jr.id ORDER BY jl.id NULLS LAST, jr.id",
+    )
+    assert status == 200
+    assert result["rows"] == [[1, 1], [None, 2]]

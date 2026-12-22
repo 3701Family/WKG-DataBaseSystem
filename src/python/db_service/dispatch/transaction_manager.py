@@ -24,6 +24,7 @@ from db_service.sql.nodes import (
 from db_service.sql.parser import parse_statement
 from db_service.storage.engine_gateway import EngineGateway
 from db_service.sql.context import ExecutionContext
+from db_service.security.privileges import principal_for, principal_for_role, effective_roles
 
 
 class _Savepoint:
@@ -306,6 +307,11 @@ class TransactionManager:
                 affected_rows=None,
             )
         if ast.is_reset:
+            if name == "role":
+                session.active_role = None
+                session.principal = principal_for(self.catalog, session.current_user or "")
+                session.roles = sorted(session.principal.roles) if session.principal else []
+                return _command()
             if name == "search_path":
                 session.search_path = ["public"]
             elif name == "timezone":
@@ -322,6 +328,27 @@ class TransactionManager:
                 allowed = {"read committed", "repeatable read", "serializable"}
                 if str(ast.value).lower() not in allowed:
                     raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "invalid transaction isolation level")
+            return _command()
+        if name == "role":
+            if ast.value is None:
+                session.active_role = None
+                refreshed = principal_for(self.catalog, session.current_user or "")
+            else:
+                requested = str(ast.value)
+                login = session.current_user or ""
+                if requested not in effective_roles(self.catalog, login):
+                    raise SqlError(
+                        sql_errors.INSUFFICIENT_PRIVILEGE,
+                        f'permission denied to set role "{requested}"',
+                    )
+                refreshed = principal_for_role(self.catalog, requested)
+                if refreshed is None:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{requested}" does not exist')
+                session.active_role = requested
+            if refreshed is None:
+                raise SqlError(sql_errors.INVALID_AUTHORIZATION_SPECIFICATION, "login user no longer exists")
+            session.principal = refreshed
+            session.roles = sorted(refreshed.roles)
             return _command()
         if name == "search_path":
             schemas = [str(item) for item in ast.value]
