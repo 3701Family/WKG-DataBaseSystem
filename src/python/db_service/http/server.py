@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -26,8 +27,10 @@ class _DatabaseHTTPServer(ThreadingHTTPServer):
         dispatcher: Any,
         config: Any,
         state: Any,
+        legacy_dispatcher: Any | None = None,
     ) -> None:
         self.dispatcher = dispatcher
+        self.legacy_dispatcher = legacy_dispatcher
         self.config = config
         self.state = state
         self._active = 0
@@ -84,12 +87,21 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_request(self) -> None:
         server: _DatabaseHTTPServer = self.server  # type: ignore[assignment]
+        dispatcher = server.dispatcher
         server.begin_request()
         self._route_session_id: str | None = None
         self._body_consumed = False
         try:
             try:
-                route = router.resolve_route(self.command, self.path)
+                route = router.resolve_route(
+                    self.command, self.path, enable_v1=bool(getattr(server.config, "enable_v1_legacy", False))
+                )
+                dispatcher = (
+                    server.dispatcher
+                    if route.version == 2 or server.legacy_dispatcher is None
+                    else server.legacy_dispatcher
+                )
+                self._dispatcher = dispatcher
                 if (
                     server.state.phase is Phase.STOPPING
                     and route.name != "health"
@@ -103,25 +115,25 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
                 self._route_session_id = route.session_id
                 if route.name == "health":
                     self._discard_optional_body()
-                    result = server.dispatcher.health()
+                    result = dispatcher.health()
                     response_writer.write_json(self, 200, result)
                 elif route.name == "create_session":
                     body = self._read_json_body()
-                    result = server.dispatcher.create_session(body)
+                    result = dispatcher.create_session(body)
                     response_writer.write_json(self, 201, result)
                 elif route.name == "delete_session":
                     self._discard_optional_body()
-                    server.dispatcher.delete_session(route.session_id or "")
+                    dispatcher.delete_session(route.session_id or "")
                     response_writer.write_no_content(self)
                 elif route.name == "execute":
                     body = self._read_json_body()
-                    result = server.dispatcher.execute(
+                    result = dispatcher.execute(
                         route.session_id or "", body
                     )
                     response_writer.write_json(self, 200, result)
                 elif route.name == "script":
                     body = self._read_json_body()
-                    result = server.dispatcher.script(route.session_id or "", body)
+                    result = dispatcher.script(route.session_id or "", body)
                     response_writer.write_json(self, 200, result)
                 else:  # pragma: no cover - route table and dispatcher are in sync
                     raise AppError(
@@ -134,7 +146,7 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
                 if exc.http_status in (413, 415):
                     self.close_connection = True
                 if exc.tx_state is None and self._route_session_id is not None:
-                    exc.tx_state = server.dispatcher.sessions.peek_tx_state(
+                    exc.tx_state = dispatcher.sessions.peek_tx_state(
                         self._route_session_id
                     )
                 self._write_error(exc)
@@ -142,14 +154,14 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
                 # A malformed JSON body or header is a request-shape failure;
                 # it never changes a session's transaction state.
                 self.close_connection = True
-                error = server.dispatcher.invalid_request(
+                error = dispatcher.invalid_request(
                     exc.message, self._route_session_id
                 )
                 self._write_error(error)
             except (ConnectionError, TimeoutError):
                 self.close_connection = True
             except Exception as exc:  # never leak a traceback to the client
-                error = server.dispatcher.internal_error(exc)
+                error = dispatcher.internal_error(exc)
                 self._write_error(error)
         finally:
             server.end_request()
@@ -208,11 +220,18 @@ class _DatabaseRequestHandler(BaseHTTPRequestHandler):
 class HttpApiServer:
     """Lifecycle wrapper around the threaded HTTP server."""
 
-    def __init__(self, config: Any, dispatcher: Any, state: Any) -> None:
+    def __init__(self, config: Any, dispatcher: Any, state: Any, legacy_dispatcher: Any | None = None) -> None:
         self.config = config
         self._server = _DatabaseHTTPServer(
-            (config.host, config.port), dispatcher, config, state
+            (config.host, config.port), dispatcher, config, state, legacy_dispatcher
         )
+        self._scheme = "http"
+        if getattr(config, "tls_cert_file", None) and getattr(config, "tls_key_file", None):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(config.tls_cert_file, config.tls_key_file)
+            self._server.socket = context.wrap_socket(self._server.socket, server_side=True)
+            self._scheme = "https"
         self._thread: threading.Thread | None = None
         self._stopped = False
 
@@ -226,7 +245,7 @@ class HttpApiServer:
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        return f"{self._scheme}://{self.host}:{self.port}"
 
     def start_background(self) -> None:
         if self._thread is not None and self._thread.is_alive():

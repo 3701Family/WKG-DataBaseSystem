@@ -16,8 +16,14 @@ from db_service.catalog.models import (
     CheckDef,
     ColumnDef,
     ForeignKeyDef,
+    FunctionDef,
+    GrantDef,
     IndexDef,
+    RoleDef,
+    SchemaDef,
+    SequenceDef,
     TableDef,
+    TriggerDef,
     UniqueDef,
     ViewDef,
 )
@@ -27,7 +33,8 @@ from db_service.storage.engine_gateway import EngineGateway
 DICTIONARY_TABLE_ID = 1
 DICTIONARY_COLUMN_TYPES = ("TEXT", "TEXT")
 DICTIONARY_ROOT_KEY = "root"
-DICTIONARY_VERSION = 1
+DICTIONARY_VERSION = 2
+SUPPORTED_DICTIONARY_VERSIONS = (1, 2)
 
 
 def serialize_catalog(catalog: Catalog) -> str:
@@ -217,6 +224,7 @@ def _table_from_dict(data: Any) -> TableDef:
         uniques=unique_defs,
         foreign_keys=foreign_keys,
         checks=checks,
+        owner=_optional_str(obj.get("owner"), f"table {name!r}.owner") or "wkg_admin",
     )
 
 
@@ -257,10 +265,10 @@ def catalog_from_dict(data: Any) -> Catalog:
 
     obj = _as_dict(data, "catalog")
     version = obj.get("version")
-    if isinstance(version, bool) or version != DICTIONARY_VERSION:
+    if isinstance(version, bool) or version not in SUPPORTED_DICTIONARY_VERSIONS:
         raise _bad(
             f"unsupported or missing dictionary version {version!r}; "
-            f"expected {DICTIONARY_VERSION}"
+            f"expected one of {SUPPORTED_DICTIONARY_VERSIONS}"
         )
     next_table_id = _as_int(obj.get("next_table_id"), "catalog.next_table_id", 2)
     next_index_id = _as_int(obj.get("next_index_id"), "catalog.next_index_id", 1)
@@ -298,10 +306,105 @@ def catalog_from_dict(data: Any) -> Catalog:
         definition = _as_str(vobj.get("definition_sql"), f"view {name!r}.definition_sql")
         if name in catalog.views or name in catalog.tables:
             raise _bad(f"view name {name!r} collides with another relation")
-        catalog.views[name] = ViewDef(name=name, definition_sql=definition)
+        catalog.views[name] = ViewDef(
+            name=name,
+            definition_sql=definition,
+            owner=_optional_str(vobj.get("owner"), f"view {name!r}.owner")
+            or "wkg_admin",
+        )
+
+    if version >= 2:
+        for raw in _as_list(obj.get("schemas", []), "catalog.schemas"):
+            sobj = _as_dict(raw, "schema")
+            name = _as_str(sobj.get("name"), "schema.name")
+            catalog.schemas[name] = SchemaDef(
+                name=name, owner=_optional_str(sobj.get("owner"), "schema.owner") or "wkg_admin"
+            )
+        for raw in _as_list(obj.get("roles", []), "catalog.roles"):
+            robj = _as_dict(raw, "role")
+            name = _as_str(robj.get("name"), "role.name")
+            memberships = _as_list(robj.get("memberships", []), f"role {name!r}.memberships")
+            if not all(isinstance(item, str) and item for item in memberships):
+                raise _bad(f"role {name!r} has invalid memberships")
+            catalog.roles[name] = RoleDef(
+                name=name,
+                can_login=_as_bool(robj.get("can_login", False), f"role {name!r}.can_login"),
+                password_hash=_optional_str(robj.get("password_hash"), f"role {name!r}.password_hash"),
+                disabled=_as_bool(robj.get("disabled", False), f"role {name!r}.disabled"),
+                superuser=_as_bool(robj.get("superuser", False), f"role {name!r}.superuser"),
+                memberships=list(memberships),
+            )
+        for raw in _as_list(obj.get("grants", []), "catalog.grants"):
+            gobj = _as_dict(raw, "grant")
+            catalog.grants.append(
+                GrantDef(
+                    grantee=_as_str(gobj.get("grantee"), "grant.grantee"),
+                    privilege=_as_str(gobj.get("privilege"), "grant.privilege").upper(),
+                    object_type=_as_str(gobj.get("object_type"), "grant.object_type").lower(),
+                    object_name=_as_str(gobj.get("object_name"), "grant.object_name"),
+                    grant_option=_as_bool(gobj.get("grant_option", False), "grant.grant_option"),
+                    grantor=_optional_str(gobj.get("grantor"), "grant.grantor"),
+                )
+            )
+        for raw in _as_list(obj.get("sequences", []), "catalog.sequences"):
+            qobj = _as_dict(raw, "sequence")
+            name = _as_str(qobj.get("name"), "sequence.name")
+            catalog.sequences[name] = SequenceDef(
+                name=name,
+                start_value=_as_int(qobj.get("start_value"), "sequence.start_value"),
+                increment=_as_int(qobj.get("increment"), "sequence.increment"),
+                min_value=_as_int(qobj.get("min_value"), "sequence.min_value"),
+                max_value=_as_int(qobj.get("max_value"), "sequence.max_value"),
+                cycle=_as_bool(qobj.get("cycle", False), "sequence.cycle"),
+                next_value=_as_int(qobj.get("next_value"), "sequence.next_value"),
+                owner=_optional_str(qobj.get("owner"), "sequence.owner") or "wkg_admin",
+            )
+        for raw in _as_list(obj.get("functions", []), "catalog.functions"):
+            fobj = _as_dict(raw, "function")
+            name = _as_str(fobj.get("name"), "function.name")
+            args = []
+            for arg in _as_list(fobj.get("args", []), "function.args"):
+                if not isinstance(arg, list) or len(arg) != 3:
+                    raise _bad("function args must be [name, type, default]")
+                args.append((str(arg[0]), str(arg[1]), None if arg[2] is None else str(arg[2])))
+            catalog.functions[name] = FunctionDef(
+                name=name,
+                args=args,
+                return_type=_as_str(fobj.get("return_type"), "function.return_type"),
+                language=_as_str(fobj.get("language"), "function.language"),
+                body=_as_str(fobj.get("body"), "function.body"),
+                volatility=str(fobj.get("volatility", "VOLATILE")),
+                security=str(fobj.get("security", "INVOKER")),
+                owner=_optional_str(fobj.get("owner"), "function.owner") or "wkg_admin",
+            )
+        for raw in _as_list(obj.get("triggers", []), "catalog.triggers"):
+            tobj = _as_dict(raw, "trigger")
+            name = _as_str(tobj.get("name"), "trigger.name")
+            events = _as_list(tobj.get("events", []), "trigger.events")
+            catalog.triggers[name] = TriggerDef(
+                name=name,
+                table_name=_as_str(tobj.get("table_name"), "trigger.table_name"),
+                timing=str(tobj.get("timing", "BEFORE")),
+                events=[str(item) for item in events],
+                orientation=str(tobj.get("orientation", "ROW")),
+                function_name=_as_str(tobj.get("function_name"), "trigger.function_name"),
+                owner=_optional_str(tobj.get("owner"), "trigger.owner") or "wkg_admin",
+            )
+
+    # Version 1 catalogs migrate in memory to version 2; startup persists it.
+    if version == 1:
+        catalog.version = 2
+    _ensure_v2_defaults(catalog)
 
     _validate_semantics(catalog)
     return catalog
+
+
+def _ensure_v2_defaults(catalog: Catalog) -> None:
+    if "public" not in catalog.schemas:
+        catalog.schemas["public"] = SchemaDef("public")
+    if "wkg_admin" not in catalog.roles:
+        catalog.roles["wkg_admin"] = RoleDef("wkg_admin", superuser=True)
 
 
 def _validate_semantics(catalog: Catalog) -> None:

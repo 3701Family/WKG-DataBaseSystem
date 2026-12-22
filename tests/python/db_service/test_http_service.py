@@ -74,6 +74,9 @@ class Client:
 
 def start_service(db_dir, **overrides):
     options = dict(host="127.0.0.1", port=0, data_dir=os.path.join(db_dir, "data"))
+    options.setdefault("bootstrap_admin_username", "admin")
+    options.setdefault("bootstrap_admin_password", "admin")
+    options.setdefault("enable_v1_legacy", True)
     options.update(overrides)
     service = DatabaseService(Config(**options))
     service.start()

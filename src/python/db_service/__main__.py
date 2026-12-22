@@ -101,12 +101,49 @@ def _build_parser() -> argparse.ArgumentParser:
         default=defaults.log_level,
         help="logging level (DEBUG, INFO, WARNING, ERROR)",
     )
+    parser.add_argument(
+        "--bootstrap-admin",
+        default=os.environ.get("WKGDB_BOOTSTRAP_ADMIN"),
+        help="initial administrator username (or WKGDB_BOOTSTRAP_ADMIN)",
+    )
+    parser.add_argument(
+        "--bootstrap-admin-password",
+        default=os.environ.get("WKGDB_BOOTSTRAP_ADMIN_PASSWORD"),
+        help="initial administrator password (or WKGDB_BOOTSTRAP_ADMIN_PASSWORD)",
+    )
+    parser.add_argument(
+        "--enable-v1-legacy",
+        action="store_true",
+        help="enable the unauthenticated /api/v1 compatibility routes",
+    )
+    parser.add_argument("--tls-cert-file", default=defaults.tls_cert_file)
+    parser.add_argument("--tls-key-file", default=defaults.tls_key_file)
+    parser.add_argument(
+        "--column-key",
+        action="append",
+        default=[],
+        metavar="NAME=BASE64",
+        help="configure a 32-byte base64 column-encryption key (repeatable)",
+    )
+    parser.add_argument(
+        "--storage-encryption-key",
+        default=os.environ.get("WKGDB_STORAGE_ENCRYPTION_KEY"),
+        help="base64 32-byte Engine storage encryption key (or WKGDB_STORAGE_ENCRYPTION_KEY)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
+        column_keys: dict[str, str] = {}
+        for entry in args.column_key:
+            if "=" not in entry:
+                raise ValueError("--column-key must be NAME=BASE64")
+            name, value = entry.split("=", 1)
+            if not name or not value:
+                raise ValueError("--column-key must be NAME=BASE64")
+            column_keys[name] = value
         config = Config(
             host=args.host,
             port=args.port,
@@ -115,6 +152,13 @@ def main(argv: list[str] | None = None) -> int:
             max_rows=args.max_rows,
             default_max_rows=args.default_max_rows,
             log_level=args.log_level,
+            bootstrap_admin_username=args.bootstrap_admin,
+            bootstrap_admin_password=args.bootstrap_admin_password,
+            enable_v1_legacy=args.enable_v1_legacy,
+            tls_cert_file=args.tls_cert_file,
+            tls_key_file=args.tls_key_file,
+            column_keys=column_keys,
+            storage_encryption_key=args.storage_encryption_key,
         )
     except ValueError as exc:
         print(f"invalid configuration: {exc}", file=sys.stderr)
@@ -132,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         _logger.error("failed to start HTTP server: %s", exc)
         service.stop()
         return 1
-    _logger.info("database service listening at %s/api/v1", base_url)
+    _logger.info("database service listening at %s/api/v2", base_url)
 
     stop_event = threading.Event()
     shutdown_done = threading.Event()

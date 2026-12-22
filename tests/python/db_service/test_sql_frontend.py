@@ -140,9 +140,10 @@ def test_parse_expressions_and_transactions():
     assert parse_statement(tokenize("BEGIN WORK")).kind == "begin"
     assert parse_statement(tokenize("commit")).kind == "commit"
     assert parse_statement(tokenize("rollback")).kind == "rollback"
-    with pytest.raises(SqlError) as exc:
-        parse_statement(tokenize("SAVEPOINT x"))
-    assert exc.value.sqlstate == "0A000"
+    savepoint = parse_statement(tokenize("SAVEPOINT x"))
+    assert savepoint.kind == "savepoint" and savepoint.name == "x"
+    assert parse_statement(tokenize("ROLLBACK TO SAVEPOINT x")).kind == "rollback_to"
+    assert parse_statement(tokenize("RELEASE SAVEPOINT x")).kind == "release"
     with pytest.raises(SqlError) as exc:
         parse_statement(tokenize("SELECT 1; SELECT 2"))
     assert exc.value.sqlstate == "42601"
