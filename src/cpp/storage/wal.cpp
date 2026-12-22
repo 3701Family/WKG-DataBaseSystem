@@ -205,6 +205,22 @@ void write_whole_durable(const std::filesystem::path& path,
 #endif
 }
 
+void atomic_replace_file(const std::filesystem::path& source,
+                         const std::filesystem::path& destination) {
+#ifdef _WIN32
+    if (!MoveFileExW(source.c_str(), destination.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fail("IO_ERROR", "cannot install write-ahead log header: " +
+                             system_error_text(GetLastError()));
+    }
+#else
+    if (::rename(source.c_str(), destination.c_str()) != 0) {
+        fail("IO_ERROR", "cannot install write-ahead log header: " +
+                             system_error_text(errno));
+    }
+#endif
+}
+
 void truncate_durable(const std::filesystem::path& path,
                       std::uint64_t size) {
 #ifdef _WIN32
@@ -388,8 +404,7 @@ WalRecovery scan_wal(const std::filesystem::path& directory,
     }
     const std::vector<std::uint8_t> bytes = read_wal_file(path);
     if (bytes.size() < kWalHeaderSize) {
-        result.needs_header_reset = true;
-        return result;
+        corrupt_wal();
     }
     if (!valid_wal_header(bytes.data())) {
         corrupt_wal();
@@ -494,8 +509,18 @@ void finalize_wal(const std::filesystem::path& directory,
     const std::filesystem::path path = directory / kWalName;
     if (recovery.needs_header_reset) {
         const auto header = make_wal_header();
-        write_whole_durable(
-            path, std::vector<std::uint8_t>(header.begin(), header.end()));
+        const std::filesystem::path temporary =
+            directory / "hotpath.wal.init";
+        try {
+            write_whole_durable(
+                temporary,
+                std::vector<std::uint8_t>(header.begin(), header.end()));
+            atomic_replace_file(temporary, path);
+        } catch (...) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            throw;
+        }
         return;
     }
     std::error_code error;
