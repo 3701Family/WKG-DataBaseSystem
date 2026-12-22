@@ -293,6 +293,10 @@ def test_v2_sql_scalar_function(v2):
         "SELECT upper('abc'), length('abcd'), substring('hello', 2, 3), abs(-5)",
     )
     assert status == 200 and result["rows"] == [["ABC", 4, "ell", 5]]
+    status, result = client.execute(
+        admin, "SELECT coalesce(NULL, NULL, 'x'), nullif(5, 5), nullif(5, 4)"
+    )
+    assert status == 200 and result["rows"] == [["x", None, 5]]
     assert client.execute(admin, "DROP FUNCTION add1")[0] == 200
     status, error = client.execute(admin, "SELECT add1(4)")
     assert status == 400 and error["error"]["sqlstate"] == "42883"
@@ -520,6 +524,15 @@ def test_v2_function_overloads_by_argument_type(v2):
     assert client.execute(admin, "SELECT ov(4)")[1]["rows"] == [[5]]
     status, error = client.execute(admin, "SELECT ov('abc')")
     assert status == 400 and error["error"]["sqlstate"] == "42883"
+
+
+def test_v2_serial_columns_assign_nextval_defaults(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    status, error = client.execute(admin, "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, label TEXT)")
+    assert status == 200, error
+    assert client.execute(admin, "INSERT INTO serial_t(label) VALUES ('a'), ('b')")[0] == 200
+    assert client.execute(admin, "SELECT id, label FROM serial_t ORDER BY id")[1]["rows"] == [[1, "a"], [2, "b"]]
 
 
 def test_v2_grant_execute_on_function(v2):

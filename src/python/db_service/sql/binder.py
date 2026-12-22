@@ -37,7 +37,7 @@ from db_service.sql.nodes import (
     UnaryOp,
 )
 from db_service.sql.parser import parse_select, parse_expression
-from db_service.security.privileges import PrivilegeChecker
+from db_service.security.privileges import PrivilegeChecker, principal_for_role
 from db_service.sql.context import ExecutionContext
 from db_service.sql.type_system import (
     BOOL_TYPE,
@@ -562,13 +562,22 @@ class Binder:
         view = self.catalog.views.get(name)
         if view is None:
             raise SqlError(sql_errors.UNDEFINED_TABLE, f'view "{name}" does not exist')
+        previous_principal = self.context.principal if self.context is not None else None
+        if self.context is not None:
+            owner_principal = principal_for_role(self.catalog, view.owner)
+            if owner_principal is not None:
+                self.context.principal = owner_principal
         try:
-            parsed = parse_select(tokenize(view.definition_sql))
-        except SqlError:
-            raise
-        return self.bind_select(
-            parsed, outer_scope=None, view_stack=view_stack + (name,)
-        )
+            try:
+                parsed = parse_select(tokenize(view.definition_sql))
+            except SqlError:
+                raise
+            return self.bind_select(
+                parsed, outer_scope=None, view_stack=view_stack + (name,)
+            )
+        finally:
+            if self.context is not None:
+                self.context.principal = previous_principal
 
     # -- expressions ---------------------------------------------------
     def bind_expression(
@@ -649,6 +658,38 @@ class Binder:
             if name == "current_user":
                 self._require_no_args(ast)
                 return self._apply_expected(BoundCurrentUser(), expected)
+            if name == "coalesce":
+                if ast.star or ast.distinct or not ast.args:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "coalesce requires at least one argument")
+                first = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=expected, allow_columns=allow_columns,
+                )
+                result_type = expected if expected is not None else first.type
+                args = [first]
+                for item in ast.args[1:]:
+                    args.append(self._bind_expr(
+                        item, scope, allow_aggregate=allow_aggregate,
+                        select_ctx=select_ctx, view_stack=view_stack,
+                        expected=result_type, allow_columns=allow_columns,
+                    ))
+                return BoundSpecialFunc("coalesce", tuple(args), result_type)
+            if name == "nullif":
+                if ast.star or ast.distinct or len(ast.args) != 2:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, "nullif requires two arguments")
+                first = self._bind_expr(
+                    ast.args[0], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=expected, allow_columns=allow_columns,
+                )
+                target_type = expected if expected is not None else first.type
+                second = self._bind_expr(
+                    ast.args[1], scope, allow_aggregate=allow_aggregate,
+                    select_ctx=select_ctx, view_stack=view_stack,
+                    expected=target_type, allow_columns=allow_columns,
+                )
+                return BoundSpecialFunc("nullif", (first, second), target_type)
             if name in ("length", "char_length"):
                 if ast.star or ast.distinct or len(ast.args) != 1:
                     raise SqlError(sql_errors.UNDEFINED_FUNCTION, f"function {name} takes one argument")
