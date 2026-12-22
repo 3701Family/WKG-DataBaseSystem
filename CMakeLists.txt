@@ -13,7 +13,11 @@ pybind11_add_module(db_hotpath MODULE
     src/python/module.cpp
     src/core/types.cpp
     src/python/python_convert.cpp
+    src/python/storage_bindings.cpp
     src/sorting/sort.cpp
+    src/storage/engine.cpp
+    src/storage/snapshot.cpp
+    src/storage/table.cpp
 )
 
 target_include_directories(db_hotpath PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
