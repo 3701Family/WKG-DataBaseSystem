@@ -3113,8 +3113,6 @@ class SqlExecutor:
                 sql_errors.FEATURE_NOT_SUPPORTED,
                 "only LANGUAGE sql scalar functions and plpgsql trigger functions are supported",
             )
-        if stmt.name in self.catalog.functions:
-            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'function "{stmt.name}" already exists')
         if not stmt.body.strip():
             raise SqlError(sql_errors.SYNTAX_ERROR, "function body must not be empty")
         arg_defs = []
@@ -3125,12 +3123,22 @@ class SqlExecutor:
             seen_args.add(arg_name)
             arg_type = resolve_type_spec(arg_type_spec)
             arg_defs.append((arg_name, arg_type.type_name, default_sql))
+        signature_types = tuple(arg[1].lower() for arg in arg_defs)
+        existing_candidates = []
+        primary = self.catalog.functions.get(stmt.name)
+        if primary is not None:
+            existing_candidates.append(primary)
+        existing_candidates.extend(
+            item for item in self.catalog.function_overloads if item.name == stmt.name
+        )
+        if any(tuple(arg[1].lower() for arg in item.args) == signature_types for item in existing_candidates):
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'function "{stmt.name}" with the same argument types already exists')
         return_type_name = (
             "trigger" if is_trigger_function
             else resolve_type_spec(stmt.return_type).type_name
         )
         new_catalog = self.catalog.clone()
-        new_catalog.functions[stmt.name] = FunctionDef(
+        definition = FunctionDef(
             name=stmt.name,
             args=arg_defs,
             return_type=return_type_name,
@@ -3140,22 +3148,64 @@ class SqlExecutor:
             security=stmt.security,
             owner=self._current_username(),
         )
+        if stmt.name not in new_catalog.functions:
+            new_catalog.functions[stmt.name] = definition
+        else:
+            new_catalog.function_overloads.append(definition)
         persist_catalog(self.gateway, new_catalog)
         self.catalog.replace(new_catalog)
         return _command_result()
 
     def _execute_drop_function(self, stmt: DropFunctionStmt) -> ExecutionResult:
         name = stmt.name
-        if name not in self.catalog.functions:
+        target_types = None
+        if stmt.arg_types:
+            target_types = tuple(
+                resolve_type_spec(spec).type_name.lower() for spec in stmt.arg_types
+            )
+        new_catalog = self.catalog.clone()
+        primary = new_catalog.functions.get(name)
+        overloads = [item for item in new_catalog.function_overloads if item.name == name]
+        removed = False
+        if target_types is None:
+            if primary is not None:
+                del new_catalog.functions[name]
+                removed = True
+            if overloads:
+                new_catalog.function_overloads = [
+                    item for item in new_catalog.function_overloads if item.name != name
+                ]
+                removed = True
+        elif primary is not None and tuple(arg[1].lower() for arg in primary.args) == target_types:
+            del new_catalog.functions[name]
+            removed = True
+            remaining = [item for item in new_catalog.function_overloads if item.name == name]
+            if remaining:
+                new_catalog.functions[name] = remaining[0]
+                new_catalog.function_overloads.remove(remaining[0])
+        else:
+            match = next(
+                (
+                    item for item in new_catalog.function_overloads
+                    if item.name == name
+                    and tuple(arg[1].lower() for arg in item.args) == target_types
+                ),
+                None,
+            )
+            if match is not None:
+                new_catalog.function_overloads.remove(match)
+                removed = True
+        if not removed:
             if stmt.if_exists:
                 return _command_result()
             raise SqlError(sql_errors.UNDEFINED_FUNCTION, f'function "{name}" does not exist')
-        new_catalog = self.catalog.clone()
-        del new_catalog.functions[name]
-        new_catalog.grants = [
-            grant for grant in new_catalog.grants
-            if not (grant.object_type == "function" and grant.object_name == name)
-        ]
+        if name not in new_catalog.functions and not any(
+            item.name == name for item in new_catalog.function_overloads
+        ):
+            new_catalog.grants = [
+                grant for grant in new_catalog.grants
+                if not (grant.object_type == "function" and grant.object_name == name)
+            ]
         persist_catalog(self.gateway, new_catalog)
         self.catalog.replace(new_catalog)
         return _command_result()

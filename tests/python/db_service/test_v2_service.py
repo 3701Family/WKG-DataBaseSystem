@@ -505,6 +505,23 @@ def test_v2_statement_level_trigger_fires_once(v2):
     assert client.execute(admin, "SELECT id, action FROM st_audit")[1]["rows"] == [[999, "INSERT"]]
 
 
+def test_v2_function_overloads_by_argument_type(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    for sql in (
+        "CREATE FUNCTION ov(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + 1'",
+        "CREATE FUNCTION ov(x TEXT) RETURNS TEXT LANGUAGE sql AS 'SELECT upper(x)'",
+    ):
+        status, error = client.execute(admin, sql)
+        assert status == 200, error
+    assert client.execute(admin, "SELECT ov(4)")[1]["rows"] == [[5]]
+    assert client.execute(admin, "SELECT ov('abc')")[1]["rows"] == [["ABC"]]
+    assert client.execute(admin, "DROP FUNCTION ov(TEXT)")[0] == 200
+    assert client.execute(admin, "SELECT ov(4)")[1]["rows"] == [[5]]
+    status, error = client.execute(admin, "SELECT ov('abc')")
+    assert status == 400 and error["error"]["sqlstate"] == "42883"
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]
