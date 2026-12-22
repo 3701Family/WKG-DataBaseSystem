@@ -3246,7 +3246,7 @@ class SqlExecutor:
         trigger_scope = Scope(scope_columns)
         values = list(old_tuple) + list(new_tuple)
         new_values = list(new_tuple)
-        tokens = tokenize(function.body)
+        tokens = tokenize(re.sub(r"\.\.", " TO ", function.body))
         position = 0
         no_return = object()
         local_values: list[Any] = []
@@ -3380,6 +3380,57 @@ class SqlExecutor:
                     position += 1
                     statements.append(("while", condition, body))
                     continue
+                if word == "for":
+                    position += 1
+                    if position >= len(tokens) or tokens[position].kind != "WORD":
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing a loop variable")
+                    loop_variable = tokens[position].value.lower()
+                    position += 1
+                    if not is_word("in"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing IN")
+                    position += 1
+                    reverse = False
+                    if is_word("reverse"):
+                        reverse = True
+                        position += 1
+                    range_start = position
+                    while position < len(tokens) and not is_word("loop"):
+                        position += 1
+                    if position >= len(tokens):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing LOOP")
+                    range_tokens = tokens[range_start:position]
+                    to_index = next(
+                        (
+                            idx for idx, token in enumerate(range_tokens)
+                            if token.kind == "WORD" and token.value.lower() == "to"
+                        ),
+                        None,
+                    )
+                    if to_index is None or to_index == 0 or to_index == len(range_tokens) - 1:
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR range must use start TO end or start..end")
+                    start_tokens = range_tokens[:to_index]
+                    end_tokens = range_tokens[to_index + 1:]
+                    position += 1
+                    body = parse_block({"end"})
+                    if not is_word("end"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing END LOOP")
+                    position += 1
+                    if not is_word("loop"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "FOR is missing LOOP")
+                    position += 1
+                    if loop_variable not in variable_positions:
+                        variable_type = int_type(32)
+                        local_index = len(local_values)
+                        variable_positions[loop_variable] = local_index
+                        trigger_scope.columns.append(ScopeColumn(
+                            None, loop_variable, variable_type,
+                            2 * len(columns) + local_index,
+                        ))
+                        local_values.append(None)
+                        local_types.append(variable_type)
+                        local_defaults.append(None)
+                    statements.append(("for", loop_variable, start_tokens, end_tokens, reverse, body))
+                    continue
                 if word in ("elsif", "else"):
                     raise SqlError(sql_errors.SYNTAX_ERROR, "unexpected branch keyword")
                 start = position
@@ -3463,6 +3514,42 @@ class SqlExecutor:
                                 sql_errors.PROGRAM_LIMIT_EXCEEDED,
                                 "WHILE loop iteration limit exceeded",
                             )
+                        result = execute_block(body_statements)
+                        if result is not no_return:
+                            return result
+                elif kind == "for":
+                    _, variable_name, start_tokens, end_tokens, reverse, body_statements = statement
+                    local_index = variable_positions[variable_name]
+                    start_value = self._eval(
+                        bind_tokens(start_tokens, local_types[local_index]), EvalEnv(env_values())
+                    )
+                    end_value = self._eval(
+                        bind_tokens(end_tokens, local_types[local_index]), EvalEnv(env_values())
+                    )
+                    if (
+                        isinstance(start_value, bool)
+                        or isinstance(end_value, bool)
+                        or not isinstance(start_value, int)
+                        or not isinstance(end_value, int)
+                    ):
+                        raise SqlError(
+                            sql_errors.DATATYPE_MISMATCH,
+                            "FOR range bounds must be integers",
+                        )
+                    values_to_iterate = (
+                        range(start_value, end_value - 1, -1)
+                        if reverse
+                        else range(start_value, end_value + 1)
+                    )
+                    iterations = 0
+                    for loop_value in values_to_iterate:
+                        iterations += 1
+                        if iterations > 10000:
+                            raise SqlError(
+                                sql_errors.PROGRAM_LIMIT_EXCEEDED,
+                                "FOR loop iteration limit exceeded",
+                            )
+                        local_values[local_index] = loop_value
                         result = execute_block(body_statements)
                         if result is not no_return:
                             return result
