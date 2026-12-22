@@ -2902,6 +2902,117 @@ class SqlExecutor:
             persist_catalog(self.gateway, new_catalog)
             self.catalog.replace(new_catalog)
             return _command_result()
+        if action == "add_constraint":
+            constraint = stmt.constraint
+            existing_names = (
+                {u.name for u in draft.uniques}
+                | {f.name for f in draft.foreign_keys}
+                | {c.name for c in draft.checks}
+            )
+            name = getattr(constraint, "name", None)
+            if isinstance(constraint, PrimaryKeyConstraint):
+                columns = list(constraint.columns)
+                self._validate_columns_exist(draft, columns)
+                if draft.primary_key:
+                    raise SqlError(sql_errors.INVALID_TABLE_DEFINITION, "table already has a primary key")
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                indices = [draft.column_index(col) for col in columns]
+                if any(row[i] is None for _rid, row in rows for i in indices):
+                    raise SqlError(sql_errors.NOT_NULL_VIOLATION, "primary key columns contain null values")
+                for col in columns:
+                    draft.column(col).nullable = False
+                draft.primary_key = columns
+                index_name = name or self._generate_relation_name(f"__pk_{resolved}", set(new_catalog.indexes) | set(new_catalog.tables))
+                if index_name in new_catalog.indexes or index_name in new_catalog.tables:
+                    raise SqlError(sql_errors.DUPLICATE_TABLE, f'relation "{index_name}" already exists')
+                idx = IndexDef(
+                    index_id=new_catalog.allocate_index_id(), name=index_name,
+                    table_id=draft.table_id, columns=columns, unique=True,
+                    constraint="primary_key", constraint_name=index_name,
+                )
+                new_catalog.indexes[index_name] = idx
+                persist_catalog(self.gateway, new_catalog)
+                self.gateway.create_index(idx.index_id, draft.key_types(columns), True)
+                self.index_maintainer.populate_new_index(draft, idx, rows)
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            if isinstance(constraint, UniqueConstraint):
+                columns = list(constraint.columns)
+                self._validate_columns_exist(draft, columns)
+                if name is not None and (name in new_catalog.indexes or name in existing_names):
+                    raise SqlError(sql_errors.DUPLICATE_OBJECT, f'constraint "{name}" already exists')
+                index_name = name or self._generate_relation_name(f"__uq_{resolved}", set(new_catalog.indexes) | set(new_catalog.tables))
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                draft.uniques.append(UniqueDef(name=index_name, columns=columns))
+                idx = IndexDef(
+                    index_id=new_catalog.allocate_index_id(), name=index_name,
+                    table_id=draft.table_id, columns=columns, unique=True,
+                    constraint="unique", constraint_name=index_name,
+                )
+                new_catalog.indexes[index_name] = idx
+                persist_catalog(self.gateway, new_catalog)
+                self.gateway.create_index(idx.index_id, draft.key_types(columns), True)
+                try:
+                    self.index_maintainer.populate_new_index(draft, idx, rows)
+                except SqlError:
+                    raise
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            if isinstance(constraint, CheckConstraint):
+                if name is None:
+                    name = self._generate_local_name(f"__ck_{resolved}", existing_names)
+                if name in existing_names:
+                    raise SqlError(sql_errors.DUPLICATE_OBJECT, f'constraint "{name}" already exists')
+                bound = self._validate_check_definition(draft, constraint.expr_sql or "", binder)
+                for _rid, row in self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                ):
+                    result = self._eval(bound, EvalEnv(row))
+                    if result is False:
+                        raise SqlError(sql_errors.CHECK_VIOLATION, f'check constraint "{name}" is violated by existing row')
+                draft.checks.append(CheckDef(name=name, expression_sql=constraint.expr_sql or ""))
+                persist_catalog(self.gateway, new_catalog)
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            if isinstance(constraint, ForeignKeyConstraint):
+                columns = list(constraint.columns)
+                self._validate_columns_exist(draft, columns)
+                ref_table_name = self.catalog.resolve_relation(
+                    constraint.ref_table, self.context.search_path if self.context else ("public",)
+                )
+                if ref_table_name is None or ref_table_name not in new_catalog.tables:
+                    raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{constraint.ref_table}" does not exist')
+                ref_table = new_catalog.tables[ref_table_name]
+                ref_columns = list(constraint.ref_columns) if constraint.ref_columns is not None else list(ref_table.primary_key)
+                if not ref_columns or len(ref_columns) != len(columns):
+                    raise SqlError("42830", "foreign key column count does not match referenced key")
+                for ref_col in ref_columns:
+                    if ref_table.column(ref_col) is None:
+                        raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{ref_col}" does not exist')
+                if not has_unique_key(new_catalog, ref_table, ref_columns):
+                    raise SqlError("42830", "there is no unique constraint matching referenced columns")
+                fk_name = name or self._generate_local_name(f"__fk_{resolved}", existing_names)
+                if fk_name in existing_names:
+                    raise SqlError(sql_errors.DUPLICATE_OBJECT, f'constraint "{fk_name}" already exists')
+                fk = ForeignKeyDef(
+                    name=fk_name, columns=columns, ref_table=ref_table_name,
+                    ref_columns=ref_columns,
+                    on_delete=getattr(constraint, "on_delete", "NO ACTION"),
+                    on_update=getattr(constraint, "on_update", "NO ACTION"),
+                )
+                draft.foreign_keys.append(fk)
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                self._validate_outgoing_fks(draft, [row for _rid, row in rows])
+                persist_catalog(self.gateway, new_catalog)
+                self.catalog.replace(new_catalog)
+                return _command_result()
+            raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "unsupported constraint type")
         raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"ALTER TABLE {action} is not supported")
 
     def _rebuild_table(self, new_catalog, resolved, new_table, old_table, transform):
