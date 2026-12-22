@@ -902,7 +902,7 @@ class Parser:
             self.expect_kw("values")
             if columns is not None:
                 raise _unsupported("column list with DEFAULT VALUES is not supported")
-            rows: list[list] = [[]]
+            rows: list[list] = []
             default_values = True
         else:
             self.expect_kw("values")
@@ -922,16 +922,13 @@ class Parser:
             returning = self.parse_select_list()
         if self.is_kw("on") or self.is_kw("overriding"):
             raise _unsupported("INSERT ... ON CONFLICT/OVERRIDING is not supported in v1")
-        if default_values:
-            # Represent DEFAULT VALUES as a row of DefaultExpr markers.  The
-            # executor expands the markers to the target table's columns.
-            rows = [[DefaultExpr()]]
         return InsertStmt(
             table=table,
             columns=columns,
             rows=rows,
             alias=alias,
             returning=returning,
+            default_values=default_values,
         )
 
     def _parse_insert_value(self):

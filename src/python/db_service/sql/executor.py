@@ -1,0 +1,1795 @@
+"""Tree-walking executor backed by the EngineGateway.
+
+The executor never imports ``db_hotpath``.  It works with bound expressions,
+calls the gateway for every table/index operation, and updates the in-memory
+catalog only after physical DDL has succeeded inside the current transaction.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, localcontext
+from typing import Any
+
+from db_service.catalog.bootstrap import persist_catalog
+from db_service.catalog.constraints import (
+    has_unique_key,
+    normalize_and_check_row,
+    referencing_foreign_keys,
+)
+from db_service.catalog.models import (
+    Catalog,
+    CheckDef,
+    ColumnDef,
+    ForeignKeyDef,
+    IndexDef,
+    TableDef,
+    UniqueDef,
+    ViewDef,
+)
+from db_service.common.errors import SqlError
+from db_service.result.encoder import ExecutionResult, OutputColumn
+from db_service.sql import sql_errors
+from db_service.sql.binder import (
+    AggregateSpec,
+    Binder,
+    BoundAggregate,
+    BoundBetween,
+    BoundBinary,
+    BoundCast,
+    BoundColumnRef,
+    BoundConst,
+    BoundCurrentDate,
+    BoundCurrentTimestamp,
+    BoundExists,
+    BoundInList,
+    BoundInSubquery,
+    BoundIsBool,
+    BoundIsNull,
+    BoundLike,
+    BoundOrderKey,
+    BoundProjection,
+    BoundScalarSubquery,
+    BoundSelect,
+    BoundUnary,
+    DerivedSource,
+    JoinPlan,
+    ScanSource,
+    Scope,
+    ScopeColumn,
+    _derive_name,
+)
+from db_service.sql.coercion import (
+    apply_type_constraints,
+    cast_value,
+    format_timestamp_naive,
+    format_timestamp_utc,
+)
+from db_service.sql.lexer import tokenize
+from db_service.sql.parser import parse_expression
+from db_service.sql.planner import IndexScanPlan, Planner
+from db_service.sql.nodes import (
+    CreateIndexStmt,
+    CreateTableStmt,
+    CreateViewStmt,
+    DefaultExpr,
+    DeleteStmt,
+    DropIndexStmt,
+    DropTableStmt,
+    DropViewStmt,
+    ForeignKeyConstraint,
+    InsertStmt,
+    PrimaryKeyConstraint,
+    SelectStmt,
+    UniqueConstraint,
+    UpdateStmt,
+)
+from db_service.sql.type_system import (
+    BOOL_TYPE,
+    DATE_TYPE,
+    TIMESTAMP_NTZ_TYPE,
+    TIMESTAMP_TYPE,
+    SqlType,
+    decimal_type,
+    int_type,
+    resolve_type_spec,
+    sql_type_from_column,
+    text_type,
+)
+from db_service.storage.engine_gateway import EngineGateway
+from db_service.storage.index_maintainer import IndexMaintainer
+
+
+@dataclass
+class EvalEnv:
+    row: tuple
+    parent: "EvalEnv | None" = None
+    agg_values: list[Any] | None = None
+
+
+def _command_result() -> ExecutionResult:
+    return ExecutionResult(kind="command", affected_rows=None)
+
+
+class SqlExecutor:
+    def __init__(self, catalog: Catalog, gateway: EngineGateway) -> None:
+        self.catalog = catalog
+        self.gateway = gateway
+        self.index_maintainer = IndexMaintainer(gateway)
+        self.planner = Planner(catalog)
+
+    # -- entry point ---------------------------------------------------
+    def execute(self, ast: Any, params: list[Any] | None = None) -> ExecutionResult:
+        params = list(params or [])
+        if isinstance(ast, SelectStmt):
+            binder = Binder(self.catalog, params)
+            bound = binder.bind_select(ast)
+            self.planner.plan(bound)
+            rows = self._execute_select(bound)
+            return ExecutionResult(
+                kind="rows",
+                columns=[
+                    OutputColumn(p.name, p.type.code, p.type.type_name)
+                    for p in bound.projections
+                ],
+                rows=rows,
+                affected_rows=None,
+            )
+        if isinstance(ast, InsertStmt):
+            return self._execute_insert(ast, params)
+        if isinstance(ast, UpdateStmt):
+            return self._execute_update(ast, params)
+        if isinstance(ast, DeleteStmt):
+            return self._execute_delete(ast, params)
+        if isinstance(ast, CreateTableStmt):
+            return self._execute_create_table(ast)
+        if isinstance(ast, CreateIndexStmt):
+            return self._execute_create_index(ast)
+        if isinstance(ast, DropTableStmt):
+            return self._execute_drop_table(ast)
+        if isinstance(ast, DropIndexStmt):
+            return self._execute_drop_index(ast)
+        if isinstance(ast, CreateViewStmt):
+            return self._execute_create_view(ast)
+        if isinstance(ast, DropViewStmt):
+            return self._execute_drop_view(ast)
+        raise SqlError(
+            sql_errors.FEATURE_NOT_SUPPORTED,
+            f"statement type {type(ast).__name__} is not supported",
+        )
+
+    # -- SELECT execution ----------------------------------------------
+    def _execute_select(
+        self, select: BoundSelect, outer_env: EvalEnv | None = None
+    ) -> list[tuple]:
+        self.planner.plan(select)
+        rows = self._eval_from(select.source, outer_env)
+        if select.where is not None:
+            filtered: list[tuple] = []
+            for row in rows:
+                value = self._eval(select.where, EvalEnv(row, outer_env))
+                if value is True:
+                    filtered.append(row)
+            rows = filtered
+
+        records: list[tuple[tuple, tuple]] = []
+        if not select.grouped:
+            for row in rows:
+                env = EvalEnv(row, outer_env)
+                output = tuple(self._eval(p.expr, env) for p in select.projections)
+                order_values = tuple(
+                    self._eval(order.expr, env) for order in select.order_by
+                )
+                records.append((output, order_values))
+        else:
+            groups: list[list[tuple]]
+            if select.group_by:
+                grouped: dict[tuple, list[tuple]] = {}
+                for row in rows:
+                    env = EvalEnv(row, outer_env)
+                    key = tuple(self._eval(expr, env) for expr in select.group_by)
+                    grouped.setdefault(key, []).append(row)
+                groups = list(grouped.values())
+            else:
+                groups = [rows]
+
+            for group_rows in groups:
+                representative = (
+                    group_rows[0]
+                    if group_rows
+                    else tuple([None] * select.width)
+                )
+                agg_values = [
+                    self._compute_aggregate(spec, group_rows, outer_env)
+                    for spec in select.aggregates
+                ]
+                env = EvalEnv(
+                    representative,
+                    outer_env,
+                    agg_values=agg_values if select.aggregates else None,
+                )
+                if select.having is not None:
+                    if self._eval(select.having, env) is not True:
+                        continue
+                output = tuple(self._eval(p.expr, env) for p in select.projections)
+                order_values = tuple(
+                    self._eval(order.expr, env) for order in select.order_by
+                )
+                records.append((output, order_values))
+
+        if select.distinct:
+            seen: set[tuple] = set()
+            distinct_records: list[tuple[tuple, tuple]] = []
+            for record in records:
+                if record[0] in seen:
+                    continue
+                seen.add(record[0])
+                distinct_records.append(record)
+            records = distinct_records
+
+        if select.order_by and records:
+            keys = [record[1] for record in records]
+            fields = [
+                (order.descending, order.nulls_first) for order in select.order_by
+            ]
+            permutation = self.gateway.sort_indices(keys, fields, limit=None)
+            records = [records[index] for index in permutation]
+
+        offset = self._eval_limit(select.offset, "OFFSET", is_offset=True)
+        limit = self._eval_limit(select.limit, "LIMIT", is_offset=False)
+        start = offset or 0
+        if limit is None:
+            records = records[start:]
+        else:
+            records = records[start : start + limit]
+        return [record[0] for record in records]
+
+    def _eval_limit(
+        self, expr: Any, clause: str, *, is_offset: bool
+    ) -> int | None:
+        if expr is None:
+            return None if not is_offset else 0
+        value = self._eval(expr, EvalEnv((), None))
+        if value is None:
+            return None if not is_offset else 0
+        if type(value) is not int:
+            raise SqlError(
+                sql_errors.DATATYPE_MISMATCH,
+                f"argument of {clause} must be an integer",
+            )
+        if value < 0:
+            raise SqlError(
+                "2201W" if not is_offset else "2201X",
+                f"invalid {clause.lower()} value: must not be negative",
+            )
+        return value
+
+    def _eval_from(
+        self, source: Any, outer_env: EvalEnv | None
+    ) -> list[tuple]:
+        if source is None:
+            return [()]
+        if isinstance(source, ScanSource):
+            return self._scan_source(source)
+        if isinstance(source, DerivedSource):
+            return self._execute_select(source.plan, None)
+        if isinstance(source, JoinPlan):
+            left_rows = self._eval_from(source.left, outer_env)
+            right_rows = self._eval_from(source.right, outer_env)
+            if source.kind == "cross" or source.kind == "inner":
+                result: list[tuple] = []
+                for left in left_rows:
+                    for right in right_rows:
+                        combined = left + right
+                        if source.kind == "cross" or source.condition is None:
+                            result.append(combined)
+                        else:
+                            if (
+                                self._eval(
+                                    source.condition,
+                                    EvalEnv(combined, outer_env),
+                                )
+                                is True
+                            ):
+                                result.append(combined)
+                return result
+            if source.kind == "left":
+                right_width = self._plan_width(source.right)
+                result = []
+                for left in left_rows:
+                    matched = False
+                    for right in right_rows:
+                        combined = left + right
+                        if (
+                            source.condition is None
+                            or self._eval(
+                                source.condition, EvalEnv(combined, outer_env)
+                            )
+                            is True
+                        ):
+                            result.append(combined)
+                            matched = True
+                    if not matched:
+                        result.append(left + tuple([None] * right_width))
+                return result
+        raise RuntimeError(f"unknown FROM plan {type(source).__name__}")
+
+    def _plan_width(self, plan: Any) -> int:
+        if isinstance(plan, ScanSource):
+            return len(plan.table.columns)
+        if isinstance(plan, DerivedSource):
+            return len(plan.plan.output_columns)
+        if isinstance(plan, JoinPlan):
+            return self._plan_width(plan.left) + self._plan_width(plan.right)
+        return 0
+
+    def _scan_source(self, source: ScanSource) -> list[tuple]:
+        table = source.table
+        column_types = table.column_types
+        plan: IndexScanPlan | None = source.scan_plan
+        if plan is None:
+            return [
+                row
+                for _, row in self.gateway.table_scan(
+                    table.table_id, column_types, after_rid=None, limit=None
+                )
+            ]
+        index_def = plan.index_def
+        key_types = table.key_types(index_def.columns)
+        rids: list[int] = []
+        seen: set[int] = set()
+
+        def add(values: tuple[int, ...]) -> None:
+            for rid in values:
+                if rid not in seen:
+                    seen.add(rid)
+                    rids.append(rid)
+
+        if plan.method == "lookup":
+            for key in plan.keys:
+                add(
+                    self.gateway.index_lookup(
+                        index_def.index_id, key_types, index_def.unique, key
+                    )
+                )
+        elif plan.method == "prefix_lookup":
+            for key in plan.keys:
+                add(
+                    self.gateway.index_prefix_lookup(
+                        index_def.index_id, key_types, index_def.unique, key
+                    )
+                )
+        elif plan.method == "lookup_union":
+            for key in plan.keys:
+                add(
+                    self.gateway.index_lookup(
+                        index_def.index_id, key_types, index_def.unique, key
+                    )
+                )
+        elif plan.method == "prefix_lookup_union":
+            for key in plan.keys:
+                add(
+                    self.gateway.index_prefix_lookup(
+                        index_def.index_id, key_types, index_def.unique, key
+                    )
+                )
+        elif plan.method in ("range", "prefix_range"):
+            if plan.prefix_len is None:
+                raise RuntimeError("range plan is missing prefix_len")
+            if plan.method == "range":
+                rids_raw = self.gateway.index_range(
+                    index_def.index_id,
+                    key_types,
+                    index_def.unique,
+                    plan.low,
+                    plan.high,
+                    low_inclusive=plan.low_inclusive,
+                    high_inclusive=plan.high_inclusive,
+                    limit=None,
+                )
+            else:
+                rids_raw = self.gateway.index_prefix_range(
+                    index_def.index_id,
+                    key_types,
+                    index_def.unique,
+                    plan.prefix_len,
+                    plan.low,
+                    plan.high,
+                    low_inclusive=plan.low_inclusive,
+                    high_inclusive=plan.high_inclusive,
+                    limit=None,
+                )
+            add(rids_raw)
+        else:
+            raise RuntimeError(f"unknown index scan method {plan.method!r}")
+        if not rids:
+            return []
+        rows = self.gateway.table_get_many(table.table_id, column_types, rids)
+        return [row for row in rows if row is not None]
+
+    # -- expression evaluation ----------------------------------------
+    def _eval(self, expr: Any, env: EvalEnv) -> Any:
+        if isinstance(expr, BoundConst):
+            return expr.value
+        if isinstance(expr, BoundColumnRef):
+            target_env = env
+            for _ in range(expr.depth):
+                if target_env.parent is None:
+                    raise RuntimeError("missing outer row for correlated column")
+                target_env = target_env.parent
+            return target_env.row[expr.index]
+        if isinstance(expr, BoundAggregate):
+            if env.agg_values is None:
+                raise RuntimeError("aggregate value used outside grouped evaluation")
+            return env.agg_values[expr.index]
+        if isinstance(expr, BoundUnary):
+            value = self._eval(expr.operand, env)
+            if expr.op == "NOT":
+                if value is None:
+                    return None
+                return not bool(value)
+            if value is None:
+                return None
+            if expr.op == "+":
+                return apply_type_constraints(value, expr.type)
+            if expr.op == "-":
+                return apply_type_constraints(-value, expr.type)
+            raise RuntimeError(f"unknown unary op {expr.op}")
+        if isinstance(expr, BoundBinary):
+            return self._eval_binary(expr, env)
+        if isinstance(expr, BoundIsNull):
+            value = self._eval(expr.expr, env)
+            result = value is None
+            return not result if expr.negated else result
+        if isinstance(expr, BoundIsBool):
+            value = self._eval(expr.expr, env)
+            if expr.value is None:
+                result = value is None
+            elif value is None:
+                result = False
+            else:
+                result = bool(value) is expr.value
+            return not result if expr.negated else result
+        if isinstance(expr, BoundInList):
+            return self._eval_in_list(expr, env)
+        if isinstance(expr, BoundInSubquery):
+            return self._eval_in_subquery(expr, env)
+        if isinstance(expr, BoundBetween):
+            value = self._eval(expr.expr, env)
+            low = self._eval(expr.low, env)
+            high = self._eval(expr.high, env)
+            first = self._compare(">=", value, low)
+            second = self._compare("<=", value, high)
+            result = self._and3(first, second)
+            if expr.negated:
+                result = None if result is None else not result
+            return result
+        if isinstance(expr, BoundLike):
+            return self._eval_like(expr, env)
+        if isinstance(expr, BoundCast):
+            value = self._eval(expr.inner, env)
+            return cast_value(value, expr.inner.type, expr.target)
+        if isinstance(expr, BoundCurrentDate):
+            return datetime.now().astimezone().date()
+        if isinstance(expr, BoundCurrentTimestamp):
+            now = datetime.now().astimezone()
+            if expr.with_tz:
+                return now
+            return now.replace(tzinfo=None)
+        if isinstance(expr, BoundScalarSubquery):
+            rows = self._execute_select(expr.select, env)
+            if not rows:
+                return None
+            if len(rows) > 1:
+                raise SqlError(
+                    sql_errors.CARDINALITY_VIOLATION,
+                    "more than one row returned by a subquery used as an expression",
+                )
+            return rows[0][0]
+        if isinstance(expr, BoundExists):
+            rows = self._execute_select(expr.select, env)
+            return bool(rows)
+        raise RuntimeError(f"cannot evaluate bound expression {type(expr).__name__}")
+
+    @staticmethod
+    def _and3(left: bool | None, right: bool | None) -> bool | None:
+        if left is False or right is False:
+            return False
+        if left is True and right is True:
+            return True
+        return None
+
+    @staticmethod
+    def _or3(left: bool | None, right: bool | None) -> bool | None:
+        if left is True or right is True:
+            return True
+        if left is False and right is False:
+            return False
+        return None
+
+    def _compare(self, op: str, left: Any, right: Any) -> bool | None:
+        if left is None or right is None:
+            return None
+        try:
+            if op == "=":
+                return left == right
+            if op in ("<>", "!="):
+                return left != right
+            if op == "<":
+                return left < right
+            if op == "<=":
+                return left <= right
+            if op == ">":
+                return left > right
+            if op == ">=":
+                return left >= right
+        except TypeError as exc:
+            raise SqlError(
+                sql_errors.DATATYPE_MISMATCH,
+                f"cannot compare values of types {type(left).__name__} and "
+                f"{type(right).__name__}",
+            ) from exc
+        raise RuntimeError(f"unknown comparison operator {op}")
+
+    def _eval_binary(self, expr: BoundBinary, env: EvalEnv) -> Any:
+        op = expr.op
+        if op == "AND":
+            left = self._eval(expr.left, env)
+            if left is False:
+                return False
+            right = self._eval(expr.right, env)
+            return self._and3(left, right)
+        if op == "OR":
+            left = self._eval(expr.left, env)
+            if left is True:
+                return True
+            right = self._eval(expr.right, env)
+            return self._or3(left, right)
+        left = self._eval(expr.left, env)
+        right = self._eval(expr.right, env)
+        if op in ("=", "<>", "!=", "<", "<=", ">", ">="):
+            return self._compare(op, left, right)
+        if op == "||":
+            if left is None or right is None:
+                return None
+            return left + right
+        if left is None or right is None:
+            return None
+        if expr.type.code == "INT":
+            a, b = int(left), int(right)
+            if op == "+":
+                result = a + b
+            elif op == "-":
+                result = a - b
+            elif op == "*":
+                result = a * b
+            elif op == "/":
+                if b == 0:
+                    raise SqlError(sql_errors.DIVISION_BY_ZERO, "division by zero")
+                result = self._trunc_div(a, b)
+            elif op == "%":
+                if b == 0:
+                    raise SqlError(sql_errors.DIVISION_BY_ZERO, "division by zero")
+                result = a - self._trunc_div(a, b) * b
+            else:
+                raise RuntimeError(f"unknown arithmetic operator {op}")
+            return apply_type_constraints(result, expr.type)
+        if expr.type.code == "DECIMAL":
+            a = left if isinstance(left, Decimal) else Decimal(left)
+            b = right if isinstance(right, Decimal) else Decimal(right)
+            with localcontext() as ctx:
+                ctx.prec = 80
+                try:
+                    if op == "+":
+                        result = a + b
+                    elif op == "-":
+                        result = a - b
+                    elif op == "*":
+                        result = a * b
+                    elif op == "/":
+                        if b == 0:
+                            raise SqlError(
+                                sql_errors.DIVISION_BY_ZERO, "division by zero"
+                            )
+                        result = a / b
+                    elif op == "%":
+                        if b == 0:
+                            raise SqlError(
+                                sql_errors.DIVISION_BY_ZERO, "division by zero"
+                            )
+                        result = a % b
+                    else:
+                        raise RuntimeError(f"unknown arithmetic operator {op}")
+                except InvalidOperation as exc:
+                    raise SqlError(
+                        sql_errors.NUMERIC_VALUE_OUT_OF_RANGE,
+                        "numeric operation failed",
+                    ) from exc
+            return apply_type_constraints(result, expr.type)
+        raise RuntimeError(f"arithmetic on type {expr.type.code}")
+
+    @staticmethod
+    def _trunc_div(a: int, b: int) -> int:
+        quotient = abs(a) // abs(b)
+        return -quotient if (a < 0) != (b < 0) else quotient
+
+    def _eval_in_list(self, expr: BoundInList, env: EvalEnv) -> bool | None:
+        left = self._eval(expr.expr, env)
+        items = [self._eval(item, env) for item in expr.items]
+        if left is None:
+            return None
+        has_null = False
+        for item in items:
+            if item is None:
+                has_null = True
+                continue
+            if left == item:
+                return not expr.negated
+        if has_null:
+            return None
+        return expr.negated
+
+    def _eval_in_subquery(self, expr: BoundInSubquery, env: EvalEnv) -> bool | None:
+        left = self._eval(expr.expr, env)
+        rows = self._execute_select(expr.select, env)
+        if not rows:
+            return expr.negated
+        if left is None:
+            return None
+        has_null = False
+        for row in rows:
+            item = row[0]
+            if item is None:
+                has_null = True
+                continue
+            if left == item:
+                return not expr.negated
+        if has_null:
+            return None
+        return expr.negated
+
+    def _eval_like(self, expr: BoundLike, env: EvalEnv) -> bool | None:
+        value = self._eval(expr.expr, env)
+        pattern = self._eval(expr.pattern, env)
+        if expr.escape is not None:
+            escape = self._eval(expr.escape, env)
+            if escape is None:
+                return None
+            if len(escape) != 1:
+                raise SqlError(
+                    sql_errors.INVALID_ESCAPE,
+                    "LIKE ESCAPE string must be exactly one character",
+                )
+            escape_char = escape
+        else:
+            escape_char = "\\"
+        if value is None or pattern is None:
+            return None
+        regex = self._like_to_regex(pattern, escape_char)
+        flags = re.DOTALL | (re.IGNORECASE if expr.case_insensitive else 0)
+        matched = re.match(regex, value, flags) is not None
+        return not matched if expr.negated else matched
+
+    @staticmethod
+    def _like_to_regex(pattern: str, escape_char: str) -> str:
+        pieces: list[str] = ["\\A"]
+        i = 0
+        while i < len(pattern):
+            ch = pattern[i]
+            if ch == escape_char:
+                if i + 1 >= len(pattern):
+                    raise SqlError(
+                        sql_errors.INVALID_ESCAPE,
+                        "LIKE pattern must not end with escape character",
+                    )
+                pieces.append(re.escape(pattern[i + 1]))
+                i += 2
+                continue
+            if ch == "%":
+                pieces.append(".*")
+            elif ch == "_":
+                pieces.append(".")
+            else:
+                pieces.append(re.escape(ch))
+            i += 1
+        pieces.append("\\Z")
+        return "".join(pieces)
+
+    # -- aggregates ----------------------------------------------------
+    def _compute_aggregate(
+        self, spec: AggregateSpec, rows: list[tuple], outer_env: EvalEnv | None
+    ) -> Any:
+        if spec.star:
+            return len(rows)
+        assert spec.arg is not None
+        values: list[Any] = []
+        for row in rows:
+            value = self._eval(spec.arg, EvalEnv(row, outer_env))
+            if value is not None:
+                values.append(value)
+        if spec.distinct:
+            values = self._dedupe_values(values)
+        if spec.func == "count":
+            return len(values)
+        if not values:
+            return None
+        if spec.func == "sum":
+            target = spec.result_type
+            if target.code == "INT":
+                total_int = sum(int(value) for value in values)
+                return apply_type_constraints(total_int, target)
+            with localcontext() as ctx:
+                ctx.prec = 80
+                total = Decimal(0)
+                for value in values:
+                    total += value if isinstance(value, Decimal) else Decimal(value)
+            return total
+        if spec.func == "avg":
+            with localcontext() as ctx:
+                ctx.prec = 60
+                total = Decimal(0)
+                for value in values:
+                    total += value if isinstance(value, Decimal) else Decimal(value)
+                return total / Decimal(len(values))
+        if spec.func == "min":
+            best = values[0]
+            for value in values[1:]:
+                if self._compare("<", value, best) is True:
+                    best = value
+            return best
+        if spec.func == "max":
+            best = values[0]
+            for value in values[1:]:
+                if self._compare(">", value, best) is True:
+                    best = value
+            return best
+        raise RuntimeError(f"unknown aggregate {spec.func}")
+
+    @staticmethod
+    def _dedupe_values(values: list[Any]) -> list[Any]:
+        result: list[Any] = []
+        for value in values:
+            if not any(
+                type(value) is type(existing) and value == existing
+                if (type(value) is bool or type(existing) is bool)
+                else value == existing
+                for existing in result
+            ):
+                result.append(value)
+        return result
+
+    # -- DML helpers ---------------------------------------------------
+    def _target_table(self, name: str, alias: str | None) -> TableDef:
+        kind = self.catalog.relation_kind(name)
+        if kind is None:
+            raise SqlError(
+                sql_errors.UNDEFINED_TABLE, f'relation "{name}" does not exist'
+            )
+        if kind == "view":
+            raise SqlError(
+                sql_errors.FEATURE_NOT_SUPPORTED,
+                f'view "{name}" is read-only in v1',
+            )
+        return self.catalog.tables[name]
+
+    @staticmethod
+    def _target_scope(table: TableDef, alias: str) -> Scope:
+        return Scope(
+            [
+                ScopeColumn(
+                    alias,
+                    column.name,
+                    sql_type_from_column(column),
+                    index,
+                )
+                for index, column in enumerate(table.columns)
+            ]
+        )
+
+    def _compile_returning(
+        self,
+        items: Any,
+        table: TableDef,
+        alias: str,
+        binder: Binder,
+    ) -> tuple[list[BoundProjection] | None, list[OutputColumn] | None]:
+        if items is None:
+            return None, None
+        scope = self._target_scope(table, alias)
+        projections: list[BoundProjection] = []
+        for item in items:
+            if item.is_star:
+                if item.star_qualifier is not None and item.star_qualifier != alias:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_TABLE,
+                        f'missing FROM-clause entry for table "{item.star_qualifier}"',
+                    )
+                for index, column in enumerate(table.columns):
+                    sql_type = sql_type_from_column(column)
+                    projections.append(
+                        BoundProjection(
+                            BoundColumnRef(0, index, column.name, sql_type),
+                            column.name,
+                            sql_type,
+                        )
+                    )
+            else:
+                bound = binder.bind_expression(
+                    item.expr,
+                    scope=scope,
+                    expected=None,
+                    allow_aggregate=False,
+                )
+                name = item.alias if item.alias is not None else _derive_name(item.expr, bound)
+                projections.append(BoundProjection(bound, name, bound.type))
+        columns = [
+            OutputColumn(p.name, p.type.code, p.type.type_name) for p in projections
+        ]
+        return projections, columns
+
+    def _compile_checks(
+        self, table: TableDef, binder: Binder
+    ) -> list[tuple[CheckDef, Any]]:
+        if not table.checks:
+            return []
+        scope = Scope(
+            [
+                ScopeColumn(
+                    table.name,
+                    column.name,
+                    sql_type_from_column(column),
+                    index,
+                )
+                for index, column in enumerate(table.columns)
+            ]
+        )
+        compiled: list[tuple[CheckDef, Any]] = []
+        for check in table.checks:
+            ast = parse_expression(tokenize(check.expression_sql))
+            bound = binder.bind_expression(
+                ast,
+                scope=scope,
+                expected=BOOL_TYPE,
+                allow_aggregate=False,
+            )
+            compiled.append((check, bound))
+        return compiled
+
+    def _compile_default(
+        self, binder: Binder, column: ColumnDef
+    ) -> Any | None:
+        if column.default_sql is None:
+            return None
+        ast = parse_expression(tokenize(column.default_sql))
+        return binder.bind_expression(
+            ast,
+            scope=Scope([]),
+            expected=sql_type_from_column(column),
+            allow_aggregate=False,
+            allow_columns=False,
+        )
+
+    def _run_checks(
+        self, table: TableDef, compiled: list[tuple[CheckDef, Any]], row: tuple
+    ) -> None:
+        env = EvalEnv(row)
+        for check, bound in compiled:
+            if self._eval(bound, env) is False:
+                raise SqlError(
+                    sql_errors.CHECK_VIOLATION,
+                    f'new row for relation "{table.name}" violates check constraint '
+                    f'"{check.name}"',
+                )
+
+    def _returning_row(
+        self, projections: list[BoundProjection], row: tuple
+    ) -> tuple:
+        env = EvalEnv(row)
+        return tuple(self._eval(p.expr, env) for p in projections)
+
+    def _find_index_for_columns(
+        self, table: TableDef, columns: list[str], *, unique_only: bool = False
+    ) -> IndexDef | None:
+        for index in self.catalog.indexes_for_table(table.table_id):
+            if index.columns == list(columns) and (index.unique or not unique_only):
+                return index
+        return None
+
+    def _parent_key_exists(
+        self, parent: TableDef, columns: list[str], values: tuple
+    ) -> bool:
+        index = self._find_index_for_columns(parent, columns, unique_only=True)
+        if index is not None:
+            return bool(
+                self.gateway.index_lookup(
+                    index.index_id,
+                    parent.key_types(index.columns),
+                    index.unique,
+                    values,
+                )
+            )
+        column_indices = [parent.column_index(name) for name in columns]
+        for _, row in self.gateway.table_scan(
+            parent.table_id, parent.column_types, after_rid=None, limit=None
+        ):
+            if tuple(row[i] for i in column_indices) == values:
+                return True
+        return False
+
+    def _has_referencing_rows(
+        self, child: TableDef, fk: ForeignKeyDef, key_values: tuple
+    ) -> bool:
+        index = self._find_index_for_columns(child, fk.columns)
+        if index is not None:
+            return bool(
+                self.gateway.index_lookup(
+                    index.index_id,
+                    child.key_types(index.columns),
+                    index.unique,
+                    key_values,
+                )
+            )
+        column_indices = [child.column_index(name) for name in fk.columns]
+        for _, row in self.gateway.table_scan(
+            child.table_id, child.column_types, after_rid=None, limit=None
+        ):
+            current = tuple(row[i] for i in column_indices)
+            if any(value is None for value in current):
+                continue
+            if current == key_values:
+                return True
+        return False
+
+    def _validate_outgoing_fks(
+        self, table: TableDef, rows: list[tuple]
+    ) -> None:
+        for fk in table.foreign_keys:
+            local_indices = [table.column_index(name) for name in fk.columns]
+            parent = self.catalog.tables[fk.ref_table]
+            for row in rows:
+                values = tuple(row[i] for i in local_indices)
+                if any(value is None for value in values):
+                    continue
+                if not self._parent_key_exists(parent, fk.ref_columns, values):
+                    raise SqlError(
+                        sql_errors.FOREIGN_KEY_VIOLATION,
+                        f'insert or update on table "{table.name}" violates foreign '
+                        f'key constraint "{fk.name}"',
+                    )
+
+    @staticmethod
+    def _inbound_violation(
+        action: str, parent: TableDef, child: TableDef, fk: ForeignKeyDef
+    ) -> SqlError:
+        return SqlError(
+            sql_errors.FOREIGN_KEY_VIOLATION,
+            f'{action} on table "{parent.name}" violates foreign key constraint '
+            f'"{fk.name}" on table "{child.name}"',
+        )
+
+    # -- INSERT --------------------------------------------------------
+    def _execute_insert(self, stmt: InsertStmt, params: list[Any]) -> ExecutionResult:
+        binder = Binder(self.catalog, params)
+        table = self._target_table(stmt.table, stmt.alias)
+        alias = stmt.alias or table.name
+        if stmt.columns is not None:
+            seen: set[str] = set()
+            for name in stmt.columns:
+                if table.column(name) is None:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_COLUMN,
+                        f'column "{name}" of relation "{table.name}" does not exist',
+                    )
+                if name in seen:
+                    raise SqlError(
+                        sql_errors.DUPLICATE_COLUMN,
+                        f'column "{name}" specified more than once',
+                    )
+                seen.add(name)
+            target_names = list(stmt.columns)
+        else:
+            target_names = [column.name for column in table.columns]
+
+        if stmt.default_values:
+            bound_rows: list[list[Any]] = [[None] * len(target_names)]
+        else:
+            bound_rows = []
+            for row_ast in stmt.rows:
+                if len(row_ast) != len(target_names):
+                    raise SqlError(
+                        sql_errors.SYNTAX_ERROR,
+                        f"INSERT has {len(row_ast)} expressions but "
+                        f"{len(target_names)} target columns",
+                    )
+                values: list[Any] = []
+                for name, expr_ast in zip(target_names, row_ast):
+                    column = table.column(name)
+                    assert column is not None
+                    if isinstance(expr_ast, DefaultExpr):
+                        values.append(None)
+                    else:
+                        values.append(
+                            binder.bind_expression(
+                                expr_ast,
+                                scope=Scope([]),
+                                expected=sql_type_from_column(column),
+                                allow_aggregate=False,
+                                allow_columns=False,
+                            )
+                        )
+                bound_rows.append(values)
+
+        bindings: list[Any] = [None] * len(table.columns)
+        for target_index, name in enumerate(target_names):
+            column_index = table.column_index(name)
+            # Each row binds the same target column list in the same order.
+            bindings[column_index] = [
+                row[target_index] for row in bound_rows
+            ]
+
+        default_plans: dict[int, Any] = {}
+        for index, column in enumerate(table.columns):
+            values_for_col = bindings[index]
+            if values_for_col is None:
+                default_plans[index] = self._compile_default(binder, column)
+            else:
+                for bound in values_for_col:
+                    if bound is None and column.default_sql is not None:
+                        default_plans[index] = self._compile_default(binder, column)
+                        break
+
+        checks = self._compile_checks(table, binder)
+        returning_projection, returning_columns = self._compile_returning(
+            stmt.returning, table, alias, binder
+        )
+        indexes = self.catalog.indexes_for_table(table.table_id)
+
+        inserted: list[tuple[tuple, tuple]] = []
+        for row_index in range(len(bound_rows)):
+            full: list[Any] = []
+            for column_index, column in enumerate(table.columns):
+                column_bindings = bindings[column_index]
+                if column_bindings is None:
+                    bound = None
+                else:
+                    bound = column_bindings[row_index]
+                if bound is None:
+                    default_plan = default_plans.get(column_index)
+                    value = (
+                        self._eval(default_plan, EvalEnv((), None))
+                        if default_plan is not None
+                        else None
+                    )
+                else:
+                    value = self._eval(bound, EvalEnv((), None))
+                full.append(value)
+            row_tuple = normalize_and_check_row(table, tuple(full))
+            self._run_checks(table, checks, row_tuple)
+            rid = self.gateway.table_insert(
+                table.table_id, table.column_types, row_tuple
+            )
+            self.index_maintainer.insert_row(table, indexes, rid, row_tuple)
+            inserted.append((rid, row_tuple))
+
+        if inserted:
+            self._validate_outgoing_fks(table, [row for _, row in inserted])
+
+        if returning_projection is not None:
+            rows_out = [
+                self._returning_row(returning_projection, row)
+                for _, row in inserted
+            ]
+            return ExecutionResult(
+                kind="rows",
+                columns=returning_columns or [],
+                rows=rows_out,
+                affected_rows=len(inserted),
+            )
+        return ExecutionResult(
+            kind="command", columns=[], rows=[], affected_rows=len(inserted)
+        )
+
+    # -- UPDATE --------------------------------------------------------
+    def _execute_update(self, stmt: UpdateStmt, params: list[Any]) -> ExecutionResult:
+        binder = Binder(self.catalog, params)
+        table = self._target_table(stmt.table, stmt.alias)
+        alias = stmt.alias or table.name
+        scope = self._target_scope(table, alias)
+        where = (
+            binder.bind_expression(
+                stmt.where,
+                scope=scope,
+                expected=BOOL_TYPE,
+                allow_aggregate=False,
+            )
+            if stmt.where is not None
+            else None
+        )
+        seen_targets: set[str] = set()
+        assignment_plans: list[tuple[int, Any]] = []
+        for assignment in stmt.assignments:
+            column = table.column(assignment.column)
+            if column is None:
+                raise SqlError(
+                    sql_errors.UNDEFINED_COLUMN,
+                    f'column "{assignment.column}" of relation "{table.name}" does not exist',
+                )
+            if assignment.column in seen_targets:
+                raise SqlError(
+                    sql_errors.SYNTAX_ERROR,
+                    f'multiple assignments to same column "{assignment.column}"',
+                )
+            seen_targets.add(assignment.column)
+            column_index = table.column_index(assignment.column)
+            if isinstance(assignment.expr, DefaultExpr):
+                plan = self._compile_default(binder, column)
+                assignment_plans.append((column_index, ("default", plan)))
+            else:
+                bound = binder.bind_expression(
+                    assignment.expr,
+                    scope=scope,
+                    expected=sql_type_from_column(column),
+                    allow_aggregate=False,
+                )
+                assignment_plans.append((column_index, ("expr", bound)))
+        checks = self._compile_checks(table, binder)
+        returning_projection, returning_columns = self._compile_returning(
+            stmt.returning, table, alias, binder
+        )
+        indexes = self.catalog.indexes_for_table(table.table_id)
+        mutated: list[tuple[int, tuple, tuple]] = []
+        for rid, old_row in self.gateway.table_scan(
+            table.table_id, table.column_types, after_rid=None, limit=None
+        ):
+            env = EvalEnv(old_row)
+            if where is not None and self._eval(where, env) is not True:
+                continue
+            new_values = list(old_row)
+            for column_index, (kind, plan) in assignment_plans:
+                if kind == "default":
+                    value = (
+                        self._eval(plan, EvalEnv((), None))
+                        if plan is not None
+                        else None
+                    )
+                else:
+                    value = self._eval(plan, env)
+                new_values[column_index] = value
+            new_row = normalize_and_check_row(table, tuple(new_values))
+            self._run_checks(table, checks, new_row)
+            if not self.gateway.table_update(
+                table.table_id, table.column_types, rid, new_row
+            ):
+                raise RuntimeError(f"row {rid} disappeared during UPDATE")
+            self.index_maintainer.update_row(table, indexes, rid, old_row, new_row)
+            mutated.append((rid, old_row, new_row))
+
+        if mutated:
+            new_rows = [item[2] for item in mutated]
+            self._validate_outgoing_fks(table, new_rows)
+            for child, fk in referencing_foreign_keys(self.catalog, table.name):
+                parent_indices = [table.column_index(name) for name in fk.ref_columns]
+                for _, old_row, new_row in mutated:
+                    old_key = tuple(old_row[i] for i in parent_indices)
+                    new_key = tuple(new_row[i] for i in parent_indices)
+                    if old_key == new_key:
+                        continue
+                    if any(value is None for value in old_key):
+                        continue
+                    if self._has_referencing_rows(child, fk, old_key):
+                        raise self._inbound_violation(
+                            "update", table, child, fk
+                        )
+
+        if returning_projection is not None:
+            rows_out = [
+                self._returning_row(returning_projection, new_row)
+                for _, _, new_row in mutated
+            ]
+            return ExecutionResult(
+                kind="rows",
+                columns=returning_columns or [],
+                rows=rows_out,
+                affected_rows=len(mutated),
+            )
+        return ExecutionResult(
+            kind="command", columns=[], rows=[], affected_rows=len(mutated)
+        )
+
+    # -- DELETE --------------------------------------------------------
+    def _execute_delete(self, stmt: DeleteStmt, params: list[Any]) -> ExecutionResult:
+        binder = Binder(self.catalog, params)
+        table = self._target_table(stmt.table, stmt.alias)
+        alias = stmt.alias or table.name
+        scope = self._target_scope(table, alias)
+        where = (
+            binder.bind_expression(
+                stmt.where,
+                scope=scope,
+                expected=BOOL_TYPE,
+                allow_aggregate=False,
+            )
+            if stmt.where is not None
+            else None
+        )
+        returning_projection, returning_columns = self._compile_returning(
+            stmt.returning, table, alias, binder
+        )
+        indexes = self.catalog.indexes_for_table(table.table_id)
+        deleted: list[tuple] = []
+        for rid, old_row in self.gateway.table_scan(
+            table.table_id, table.column_types, after_rid=None, limit=None
+        ):
+            if where is not None and self._eval(where, EvalEnv(old_row)) is not True:
+                continue
+            self.index_maintainer.delete_row(table, indexes, rid, old_row)
+            if not self.gateway.table_delete(
+                table.table_id, table.column_types, rid
+            ):
+                raise RuntimeError(f"row {rid} disappeared during DELETE")
+            deleted.append(old_row)
+
+        if deleted:
+            for child, fk in referencing_foreign_keys(self.catalog, table.name):
+                parent_indices = [table.column_index(name) for name in fk.ref_columns]
+                for old_row in deleted:
+                    old_key = tuple(old_row[i] for i in parent_indices)
+                    if any(value is None for value in old_key):
+                        continue
+                    if self._has_referencing_rows(child, fk, old_key):
+                        raise self._inbound_violation(
+                            "delete", table, child, fk
+                        )
+
+        if returning_projection is not None:
+            rows_out = [
+                self._returning_row(returning_projection, old_row)
+                for old_row in deleted
+            ]
+            return ExecutionResult(
+                kind="rows",
+                columns=returning_columns or [],
+                rows=rows_out,
+                affected_rows=len(deleted),
+            )
+        return ExecutionResult(
+            kind="command", columns=[], rows=[], affected_rows=len(deleted)
+        )
+
+    # -- DDL helpers ---------------------------------------------------
+    def _relation_name_taken(self, catalog: Catalog, name: str) -> bool:
+        return (
+            name in catalog.tables
+            or name in catalog.views
+            or name in catalog.indexes
+        )
+
+    @staticmethod
+    def _generate_relation_name(base: str, used: set[str]) -> str:
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        return candidate
+
+    @staticmethod
+    def _generate_local_name(base: str, used: set[str]) -> str:
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        return candidate
+
+    @staticmethod
+    def _validate_columns_exist(
+        table: TableDef, columns: list[str], *, duplicate_sqlstate: str = "42701"
+    ) -> None:
+        names = {column.name for column in table.columns}
+        seen: set[str] = set()
+        for name in columns:
+            if name not in names:
+                raise SqlError(
+                    sql_errors.UNDEFINED_COLUMN,
+                    f'column "{name}" named in key does not exist',
+                )
+            if name in seen:
+                raise SqlError(
+                    duplicate_sqlstate,
+                    f'column "{name}" appears more than once',
+                )
+            seen.add(name)
+
+    def _validate_default_definition(
+        self, column: ColumnDef, binder: Binder
+    ) -> Any:
+        assert column.default_sql is not None
+        ast = parse_expression(tokenize(column.default_sql))
+        return binder.bind_expression(
+            ast,
+            scope=Scope([]),
+            expected=sql_type_from_column(column),
+            allow_aggregate=False,
+            allow_columns=False,
+        )
+
+    def _validate_check_definition(
+        self, table: TableDef, expression_sql: str, binder: Binder
+    ) -> Any:
+        scope = Scope(
+            [
+                ScopeColumn(
+                    table.name,
+                    column.name,
+                    sql_type_from_column(column),
+                    index,
+                )
+                for index, column in enumerate(table.columns)
+            ]
+        )
+        ast = parse_expression(tokenize(expression_sql))
+        return binder.bind_expression(
+            ast,
+            scope=scope,
+            expected=BOOL_TYPE,
+            allow_aggregate=False,
+        )
+
+    # -- CREATE TABLE --------------------------------------------------
+    def _execute_create_table(self, stmt: CreateTableStmt) -> ExecutionResult:
+        existing = self.catalog.relation_kind(stmt.name)
+        if existing is not None:
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(
+                sql_errors.DUPLICATE_TABLE,
+                f'relation "{stmt.name}" already exists',
+            )
+        new_catalog = self.catalog.clone()
+        binder = Binder(new_catalog, [])
+        column_names: set[str] = set()
+        for spec in stmt.columns:
+            if spec.name in column_names:
+                raise SqlError(
+                    sql_errors.DUPLICATE_COLUMN,
+                    f'column "{spec.name}" specified more than once',
+                )
+            column_names.add(spec.name)
+        if not stmt.columns:
+            raise SqlError(
+                sql_errors.INVALID_TABLE_DEFINITION,
+                "table must have at least one column",
+            )
+
+        primary_defs: list[list[str]] = []
+        inline_primary = [spec.name for spec in stmt.columns if spec.primary_key]
+        if inline_primary:
+            primary_defs.append(inline_primary)
+        unique_specs: list[tuple[str | None, list[str]]] = []
+        fk_specs: list[tuple[str | None, list[str], str, list[str] | None]] = []
+        check_specs: list[tuple[str | None, str | None]] = []
+        for spec in stmt.columns:
+            for constraint in spec.constraints:
+                if constraint.kind == "unique":
+                    unique_specs.append(
+                        (constraint.name, [spec.name])
+                    )
+                elif constraint.kind == "check":
+                    check_specs.append((constraint.name, constraint.expr_sql))
+                elif constraint.kind == "foreign_key":
+                    fk_specs.append(
+                        (
+                            constraint.name,
+                            [spec.name],
+                            constraint.ref_table or "",
+                            constraint.ref_columns,
+                        )
+                    )
+        for constraint in stmt.table_constraints:
+            if isinstance(constraint, PrimaryKeyConstraint):
+                primary_defs.append(list(constraint.columns))
+            elif isinstance(constraint, UniqueConstraint):
+                unique_specs.append((constraint.name, list(constraint.columns)))
+            elif isinstance(constraint, CheckConstraint):
+                check_specs.append((constraint.name, constraint.expr_sql))
+            elif isinstance(constraint, ForeignKeyConstraint):
+                fk_specs.append(
+                    (
+                        constraint.name,
+                        list(constraint.columns),
+                        constraint.ref_table,
+                        None
+                        if constraint.ref_columns is None
+                        else list(constraint.ref_columns),
+                    )
+                )
+        if len(primary_defs) > 1:
+            raise SqlError(
+                sql_errors.INVALID_TABLE_DEFINITION,
+                f'multiple primary keys for table "{stmt.name}" are not allowed',
+            )
+        pk_columns = list(primary_defs[0]) if primary_defs else []
+        if pk_columns:
+            if len(set(pk_columns)) != len(pk_columns):
+                raise SqlError(
+                    sql_errors.DUPLICATE_COLUMN,
+                    "primary key column appears more than once",
+                )
+            for name in pk_columns:
+                if name not in column_names:
+                    raise SqlError(
+                        sql_errors.UNDEFINED_COLUMN,
+                        f'column "{name}" named in primary key does not exist',
+                    )
+
+        table_id = new_catalog.allocate_table_id()
+        columns: list[ColumnDef] = []
+        for spec in stmt.columns:
+            sql_type = resolve_type_spec(spec.type_spec)
+            columns.append(
+                ColumnDef(
+                    name=spec.name,
+                    type_code=sql_type.code,
+                    type_name=sql_type.type_name,
+                    nullable=not (spec.not_null or spec.name in pk_columns),
+                    length=sql_type.length,
+                    precision=sql_type.precision,
+                    scale=sql_type.scale,
+                    int_bits=sql_type.int_bits,
+                    default_sql=spec.default_sql,
+                )
+            )
+        draft = TableDef(
+            table_id=table_id,
+            name=stmt.name,
+            columns=columns,
+            primary_key=pk_columns,
+        )
+        for column in columns:
+            if column.default_sql is not None:
+                self._validate_default_definition(column, binder)
+
+        used_names: set[str] = set(new_catalog.tables) | set(new_catalog.views) | set(
+            new_catalog.indexes
+        )
+        auto_indexes: list[IndexDef] = []
+        if pk_columns:
+            pk_name = self._generate_relation_name(f"__pk_{stmt.name}", used_names)
+            used_names.add(pk_name)
+            auto_indexes.append(
+                IndexDef(
+                    index_id=new_catalog.allocate_index_id(),
+                    name=pk_name,
+                    table_id=table_id,
+                    columns=list(pk_columns),
+                    unique=True,
+                    constraint="primary_key",
+                    constraint_name=pk_name,
+                )
+            )
+        for explicit_name, cols in unique_specs:
+            if not cols:
+                raise SqlError(
+                    sql_errors.INVALID_TABLE_DEFINITION,
+                    "UNIQUE constraint requires at least one column",
+                )
+            self._validate_columns_exist(draft, cols)
+            if explicit_name is not None:
+                name = explicit_name
+                if name in used_names:
+                    raise SqlError(
+                        sql_errors.DUPLICATE_TABLE,
+                        f'relation "{name}" already exists',
+                    )
+            else:
+                name = self._generate_relation_name(f"__uq_{stmt.name}", used_names)
+            used_names.add(name)
+            draft.uniques.append(UniqueDef(name=name, columns=list(cols)))
+            auto_indexes.append(
+                IndexDef(
+                    index_id=new_catalog.allocate_index_id(),
+                    name=name,
+                    table_id=table_id,
+                    columns=list(cols),
+                    unique=True,
+                    constraint="unique",
+                    constraint_name=name,
+                )
+            )
+
+        constraint_names: set[str] = set()
+        for explicit_name, cols, ref_table_name, ref_columns in fk_specs:
+            if not cols:
+                raise SqlError(
+                    sql_errors.INVALID_TABLE_DEFINITION,
+                    "FOREIGN KEY constraint requires at least one column",
+                )
+            self._validate_columns_exist(draft, cols)
+            if ref_table_name == stmt.name:
+                ref_table = draft
+            else:
+                ref_table = new_catalog.tables.get(ref_table_name)
+            if ref_table is None:
+                raise SqlError(
+                    sql_errors.UNDEFINED_TABLE,
+                    f'relation "{ref_table_name}" does not exist',
+                )
+            if ref_columns is None:
+                ref_columns = list(ref_table.primary_key)
+                if not ref_columns:
+                    raise SqlError(
+                        "42830",
+                        f'there is no primary key for referenced table "{ref_table.name}"',
+                    )
+            if len(ref_columns) != len(cols):
+                raise SqlError(
+                    "42830",
+                    "number of referencing and referenced columns for foreign key disagree",
+                )
+            ref_names = {column.name for column in ref_table.columns}
+            if any(name not in ref_names for name in ref_columns):
+                raise SqlError(
+                    sql_errors.UNDEFINED_COLUMN,
+                    f'foreign key references a column that does not exist in '
+                    f'"{ref_table.name}"',
+                )
+            for local_name, remote_name in zip(cols, ref_columns):
+                local_type = draft.column(local_name)
+                remote_type = ref_table.column(remote_name)
+                assert local_type is not None and remote_type is not None
+                if local_type.type_code != remote_type.type_code:
+                    raise SqlError(
+                        sql_errors.DATATYPE_MISMATCH,
+                        f"foreign key columns {local_name} and {remote_name} "
+                        "are of incompatible types",
+                    )
+            if ref_table is draft:
+                unique_ok = draft.primary_key == list(ref_columns) or any(
+                    unique.columns == list(ref_columns) for unique in draft.uniques
+                )
+            else:
+                unique_ok = has_unique_key(new_catalog, ref_table, list(ref_columns))
+            if not unique_ok:
+                raise SqlError(
+                    "42830",
+                    f'there is no unique constraint matching given keys for '
+                    f'referenced table "{ref_table.name}"',
+                )
+            fk_name = (
+                explicit_name
+                if explicit_name is not None
+                else self._generate_local_name(f"__fk_{stmt.name}", constraint_names)
+            )
+            constraint_names.add(fk_name)
+            draft.foreign_keys.append(
+                ForeignKeyDef(
+                    name=fk_name,
+                    columns=list(cols),
+                    ref_table=ref_table.name,
+                    ref_columns=list(ref_columns),
+                )
+            )
+
+        for explicit_name, expression_sql in check_specs:
+            if expression_sql is None:
+                raise SqlError(sql_errors.SYNTAX_ERROR, "CHECK expression is missing")
+            self._validate_check_definition(draft, expression_sql, binder)
+            check_name = (
+                explicit_name
+                if explicit_name is not None
+                else self._generate_local_name(f"__ck_{stmt.name}", constraint_names)
+            )
+            constraint_names.add(check_name)
+            draft.checks.append(
+                CheckDef(name=check_name, expression_sql=expression_sql)
+            )
+
+        for index_def in auto_indexes:
+            new_catalog.indexes[index_def.name] = index_def
+        new_catalog.tables[stmt.name] = draft
+        persist_catalog(self.gateway, new_catalog)
+        self.gateway.create_table(table_id, draft.column_types)
+        for index_def in auto_indexes:
+            self.gateway.create_index(
+                index_def.index_id,
+                draft.key_types(index_def.columns),
+                index_def.unique,
+            )
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    # -- CREATE INDEX --------------------------------------------------
+    def _execute_create_index(self, stmt: CreateIndexStmt) -> ExecutionResult:
+        kind = self.catalog.relation_kind(stmt.table)
+        if kind is None:
+            raise SqlError(
+                sql_errors.UNDEFINED_TABLE,
+                f'relation "{stmt.table}" does not exist',
+            )
+        if kind == "view":
+            raise SqlError(
+                sql_errors.WRONG_OBJECT_TYPE,
+                f'"{stmt.table}" is not a table',
+            )
+        if stmt.name is not None and self._relation_name_taken(self.catalog, stmt.name):
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(
+                sql_errors.DUPLICATE_TABLE,
+                f'relation "{stmt.name}" already exists',
+            )
+        table = self.catalog.tables[stmt.table]
+        self._validate_columns_exist(table, stmt.columns)
+        new_catalog = self.catalog.clone()
+        cloned_table = new_catalog.tables[stmt.table]
+        used_names: set[str] = (
+            set(new_catalog.tables)
+            | set(new_catalog.views)
+            | set(new_catalog.indexes)
+        )
+        name = (
+            stmt.name
+            if stmt.name is not None
+            else self._generate_relation_name(f"idx_{table.name}", used_names)
+        )
+        index_id = new_catalog.allocate_index_id()
+        index_def = IndexDef(
+            index_id=index_id,
+            name=name,
+            table_id=cloned_table.table_id,
+            columns=list(stmt.columns),
+            unique=stmt.unique,
+            constraint=None,
+            constraint_name=None,
+        )
+        new_catalog.indexes[name] = index_def
+        persist_catalog(self.gateway, new_catalog)
+        self.gateway.create_index(
+            index_id,
+            cloned_table.key_types(index_def.columns),
+            index_def.unique,
+        )
+        existing_rows = self.gateway.table_scan(
+            cloned_table.table_id,
+            cloned_table.column_types,
+            after_rid=None,
+            limit=None,
+        )
+        self.index_maintainer.populate_new_index(
+            cloned_table, index_def, existing_rows
+        )
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    # -- DROP TABLE / INDEX -------------------------------------------
+    def _execute_drop_table(self, stmt: DropTableStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        dropped_tables: list[TableDef] = []
+        dropped_indexes: list[IndexDef] = []
+        for name in stmt.names:
+            table = new_catalog.tables.get(name)
+            if table is not None:
+                inbound = [
+                    (child, fk)
+                    for child, fk in referencing_foreign_keys(new_catalog, name)
+                    if child.name != name
+                ]
+                if inbound and not stmt.cascade:
+                    raise SqlError(
+                        sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                        f'cannot drop table "{name}" because other objects depend on it',
+                    )
+                if stmt.cascade:
+                    for child, fk in inbound:
+                        child.foreign_keys = [
+                            item for item in child.foreign_keys if item is not fk
+                        ]
+                for index_def in new_catalog.indexes_for_table(table.table_id):
+                    del new_catalog.indexes[index_def.name]
+                    dropped_indexes.append(index_def)
+                del new_catalog.tables[name]
+                dropped_tables.append(table)
+            elif name in new_catalog.views:
+                if stmt.if_exists:
+                    continue
+                raise SqlError(
+                    sql_errors.WRONG_OBJECT_TYPE,
+                    f'"{name}" is a view, not a table',
+                )
+            elif stmt.if_exists:
+                continue
+            else:
+                raise SqlError(
+                    sql_errors.UNDEFINED_TABLE,
+                    f'table "{name}" does not exist',
+                )
+        if not dropped_tables:
+            return _command_result()
+        persist_catalog(self.gateway, new_catalog)
+        for index_def in dropped_indexes:
+            self.gateway.drop_index(index_def.index_id)
+        for table in dropped_tables:
+            self.gateway.drop_table(table.table_id)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_index(self, stmt: DropIndexStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        dropped: list[IndexDef] = []
+        for name in stmt.names:
+            index_def = new_catalog.indexes.get(name)
+            if index_def is None:
+                if stmt.if_exists:
+                    continue
+                if name in new_catalog.tables or name in new_catalog.views:
+                    raise SqlError(
+                        sql_errors.WRONG_OBJECT_TYPE,
+                        f'"{name}" is not an index',
+                    )
+                raise SqlError(
+                    sql_errors.UNDEFINED_TABLE,
+                    f'index "{name}" does not exist',
+                )
+            if index_def.constraint is not None:
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    f'cannot drop index "{name}" because a constraint requires it',
+                )
+            del new_catalog.indexes[name]
+            dropped.append(index_def)
+        if not dropped:
+            return _command_result()
+        persist_catalog(self.gateway, new_catalog)
+        for index_def in dropped:
+            self.gateway.drop_index(index_def.index_id)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    # -- VIEWS ---------------------------------------------------------
+    def _execute_create_view(self, stmt: CreateViewStmt) -> ExecutionResult:
+        if self.catalog.relation_kind(stmt.name) is not None:
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(
+                sql_errors.DUPLICATE_TABLE,
+                f'relation "{stmt.name}" already exists',
+            )
+        # Validate the definition now (also rejects parameter placeholders).
+        Binder(self.catalog, []).bind_select(stmt.select)
+        new_catalog = self.catalog.clone()
+        new_catalog.views[stmt.name] = ViewDef(
+            name=stmt.name, definition_sql=stmt.definition_sql
+        )
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_view(self, stmt: DropViewStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        dropped = False
+        for name in stmt.names:
+            if name in new_catalog.views:
+                del new_catalog.views[name]
+                dropped = True
+            elif name in new_catalog.tables:
+                if stmt.if_exists:
+                    continue
+                raise SqlError(
+                    sql_errors.WRONG_OBJECT_TYPE,
+                    f'"{name}" is a table, not a view',
+                )
+            elif stmt.if_exists:
+                continue
+            else:
+                raise SqlError(
+                    sql_errors.UNDEFINED_TABLE,
+                    f'view "{name}" does not exist',
+                )
+        if not dropped:
+            return _command_result()
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
