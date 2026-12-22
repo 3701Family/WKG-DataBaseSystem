@@ -9,11 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Python 3.9 COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(db_hotpath MODULE
-    src/cpp/bindings/index_bindings.cpp
-    src/cpp/bindings/module.cpp
-    src/cpp/bindings/python_convert.cpp
-    src/cpp/bindings/storage_bindings.cpp
+set(DB_HOTPATH_CORE_SOURCES
     src/cpp/core/types.cpp
     src/cpp/index/bplus_tree.cpp
     src/cpp/sorting/sort.cpp
@@ -21,6 +17,14 @@ pybind11_add_module(db_hotpath MODULE
     src/cpp/storage/index_store.cpp
     src/cpp/storage/snapshot.cpp
     src/cpp/storage/table.cpp
+)
+
+pybind11_add_module(db_hotpath MODULE
+    src/cpp/bindings/index_bindings.cpp
+    src/cpp/bindings/module.cpp
+    src/cpp/bindings/python_convert.cpp
+    src/cpp/bindings/storage_bindings.cpp
+    ${DB_HOTPATH_CORE_SOURCES}
 )
 
 target_include_directories(db_hotpath PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/cpp")
@@ -39,3 +43,26 @@ install(TARGETS db_hotpath
     LIBRARY DESTINATION .
     RUNTIME DESTINATION .
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(db_hotpath_native_tests
+        tests/cpp/db_hotpath/native_tests.cpp
+        ${DB_HOTPATH_CORE_SOURCES}
+    )
+    target_include_directories(db_hotpath_native_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/cpp"
+    )
+    target_compile_features(db_hotpath_native_tests PRIVATE cxx_std_20)
+    target_compile_definitions(db_hotpath_native_tests PRIVATE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+    if(MSVC)
+        target_compile_options(db_hotpath_native_tests PRIVATE
+            /W4 /permissive- /utf-8 /Zc:__cplusplus
+        )
+    endif()
+    add_test(NAME db_hotpath_native COMMAND db_hotpath_native_tests)
+    set_tests_properties(db_hotpath_native PROPERTIES TIMEOUT 120)
+endif()
