@@ -441,6 +441,26 @@ def test_v2_trigger_for_range_loop(v2):
     assert client.execute(admin, "SELECT v FROM trg_for")[1]["rows"] == [[15]]
 
 
+def test_v2_trigger_can_execute_dml(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE audit_log (id INT, action TEXT)")[0] == 200
+    assert client.execute(admin, "CREATE TABLE items (id INT, name TEXT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'BEGIN INSERT INTO audit_log VALUES (NEW.id, TG_OP); RETURN NEW; END'",
+    )
+    assert status == 200, error
+    assert client.execute(
+        admin,
+        "CREATE TRIGGER audit_tr BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit_fn()",
+    )[0] == 200
+    status, error = client.execute(admin, "INSERT INTO items VALUES (7, 'item')")
+    assert status == 200, error
+    assert client.execute(admin, "SELECT id, action FROM audit_log")[1]["rows"] == [[7, "INSERT"]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]

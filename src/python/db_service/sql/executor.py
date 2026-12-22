@@ -81,7 +81,7 @@ from db_service.sql.coercion import (
     format_timestamp_utc,
 )
 from db_service.sql.lexer import tokenize, split_statements
-from db_service.sql.parser import parse_expression
+from db_service.sql.parser import parse_expression, parse_statement
 from db_service.sql.planner import IndexScanPlan, Planner
 from db_service.sql.nodes import (
     AlterTableStmt,
@@ -3214,16 +3214,16 @@ class SqlExecutor:
         if timing == "BEFORE":
             current = new_row
             for trig in triggers:
-                result = self._run_trigger_function(trig, table, old_row, current)
+                result = self._run_trigger_function(trig, table, old_row, current, event)
                 if result is None:
                     return None
                 current = result
             return current
         for trig in triggers:
-            self._run_trigger_function(trig, table, old_row, new_row)
+            self._run_trigger_function(trig, table, old_row, new_row, event)
         return new_row
 
-    def _run_trigger_function(self, trig, table, old_row, new_row):
+    def _run_trigger_function(self, trig, table, old_row, new_row, event):
         function = self.catalog.functions.get(trig.function_name)
         if function is None or function.return_type.lower() != "trigger":
             raise SqlError(
@@ -3452,6 +3452,8 @@ class SqlExecutor:
                     statements.append(("raise", statement_tokens))
                 elif word in variable_positions:
                     statements.append(("assign_var", statement_tokens))
+                elif word in ("insert", "update", "delete"):
+                    statements.append(("sql", statement_tokens))
                 elif word == "end":
                     break
                 else:
@@ -3471,6 +3473,64 @@ class SqlExecutor:
                 allow_aggregate=False, select_ctx=None,
                 view_stack=(), allow_columns=True,
             )
+
+        def trigger_sql_literal(value: Any) -> str:
+            if value is None:
+                return "NULL"
+            if isinstance(value, bool):
+                return "TRUE" if value else "FALSE"
+            if isinstance(value, (int, Decimal)):
+                return str(value)
+            if isinstance(value, str):
+                return "'" + value.replace("'", "''") + "'"
+            if isinstance(value, datetime):
+                return "'" + value.isoformat() + "'"
+            if isinstance(value, date):
+                return "'" + value.isoformat() + "'"
+            if isinstance(value, (bytes, bytearray)):
+                return "decode('" + bytes(value).hex() + "', 'hex')"
+            return "'" + str(value).replace("'", "''") + "'"
+
+        def expand_trigger_sql(statement_tokens):
+            parts = []
+            index = 0
+            while index < len(statement_tokens):
+                token = statement_tokens[index]
+                if token.kind == "WORD":
+                    lowered = token.value.lower()
+                    if (
+                        lowered in ("new", "old")
+                        and index + 2 < len(statement_tokens)
+                        and statement_tokens[index + 1].value == "."
+                        and statement_tokens[index + 2].kind == "WORD"
+                    ):
+                        column_name = statement_tokens[index + 2].value
+                        try:
+                            column_index = table.column_index(column_name)
+                        except KeyError:
+                            raise SqlError(
+                                sql_errors.UNDEFINED_COLUMN,
+                                f'column "{column_name}" does not exist',
+                            ) from None
+                        source = new_values if lowered == "new" else old_tuple
+                        parts.append(trigger_sql_literal(source[column_index]))
+                        index += 3
+                        continue
+                    if lowered in variable_positions:
+                        parts.append(trigger_sql_literal(local_values[variable_positions[lowered]]))
+                        index += 1
+                        continue
+                    if lowered == "tg_op":
+                        parts.append(trigger_sql_literal(event))
+                        index += 1
+                        continue
+                    if lowered == "tg_table_name":
+                        parts.append(trigger_sql_literal(table.name))
+                        index += 1
+                        continue
+                parts.append(token.raw)
+                index += 1
+            return tokenize(" ".join(parts))
 
         def env_values():
             return tuple(list(old_tuple) + new_values + local_values)
@@ -3605,6 +3665,10 @@ class SqlExecutor:
                         raise SqlError(sql_errors.SYNTAX_ERROR, "expected = or := in variable assignment")
                     bound = bind_tokens(stmt_tokens[expr_start:], local_types[local_index])
                     local_values[local_index] = self._eval(bound, EvalEnv(env_values()))
+                elif kind == "sql":
+                    sql_tokens = expand_trigger_sql(statement[1])
+                    sql_ast = parse_statement(sql_tokens)
+                    self.execute(sql_ast, [])
             return no_return
 
         if self.context is not None:
