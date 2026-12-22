@@ -8,12 +8,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Python 3.9 COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
+if(NOT WIN32)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+endif()
 
 set(DB_HOTPATH_CORE_SOURCES
     src/cpp/core/types.cpp
     src/cpp/index/bplus_tree.cpp
     src/cpp/sorting/sort.cpp
     src/cpp/storage/engine.cpp
+    src/cpp/storage/crypto.cpp
     src/cpp/storage/index_store.cpp
     src/cpp/storage/snapshot.cpp
     src/cpp/storage/table.cpp
@@ -35,6 +39,11 @@ target_compile_definitions(db_hotpath PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
 )
+if(WIN32)
+    target_link_libraries(db_hotpath PRIVATE bcrypt)
+else()
+    target_link_libraries(db_hotpath PRIVATE OpenSSL::Crypto)
+endif()
 
 if(MSVC)
     target_compile_options(db_hotpath PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -59,6 +68,11 @@ if(BUILD_TESTING)
         NOMINMAX
         WIN32_LEAN_AND_MEAN
     )
+    if(WIN32)
+        target_link_libraries(db_hotpath_native_tests PRIVATE bcrypt)
+    else()
+        target_link_libraries(db_hotpath_native_tests PRIVATE OpenSSL::Crypto)
+    endif()
     if(MSVC)
         target_compile_options(db_hotpath_native_tests PRIVATE
             /W4 /permissive- /utf-8 /Zc:__cplusplus

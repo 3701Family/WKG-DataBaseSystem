@@ -246,7 +246,8 @@ void truncate_durable(const std::filesystem::path& path,
 
 std::vector<std::uint8_t> make_frame(std::uint8_t type,
                                      std::uint64_t sequence,
-                                     const std::vector<std::uint8_t>& payload) {
+                                     const std::vector<std::uint8_t>& payload,
+                                     const SecretKey* key) {
     if (payload.size() >
         static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max())) {
         fail("RESOURCE_EXHAUSTED", "write-ahead log record is too large");
@@ -259,17 +260,37 @@ std::vector<std::uint8_t> make_frame(std::uint8_t type,
     write_u64(frame.data() + 16, sequence);
     write_u64(frame.data() + 24,
               static_cast<std::uint64_t>(payload.size()));
-    // Bytes 32..43 are reserved for an AEAD nonce (zero in plaintext mode).
+    std::uint8_t* footer = frame.data() + kFrameHeaderSize + payload.size();
+    if (key == nullptr) {
+        // Bytes 32..43 hold the nonce (zero in plaintext mode).
+        write_u64(frame.data() + 44,
+                  fnv1a64(frame.data(), kFrameHeaderSize - 8));
+        if (!payload.empty()) {
+            std::copy(payload.begin(), payload.end(),
+                      frame.begin() +
+                          static_cast<std::ptrdiff_t>(kFrameHeaderSize));
+        }
+        write_u64(footer, fnv1a64(payload.data(), payload.size()));
+        write_u64(footer + 8, kPlainFooterMarker);
+        return frame;
+    }
+    std::array<std::uint8_t, kAeadNonceBytes> nonce{};
+    std::array<std::uint8_t, kAeadTagBytes> tag{};
+    std::vector<std::uint8_t> ciphertext;
+    const std::span<const std::uint8_t> aad(frame.data(), 32);
+    if (!aead_seal(*key, aad, payload, nonce, ciphertext, tag) ||
+        ciphertext.size() != payload.size()) {
+        fail("INTERNAL_ERROR", "cannot encrypt write-ahead log record");
+    }
+    std::copy(nonce.begin(), nonce.end(), frame.begin() + 32);
     write_u64(frame.data() + 44,
               fnv1a64(frame.data(), kFrameHeaderSize - 8));
-    if (!payload.empty()) {
-        std::copy(payload.begin(), payload.end(),
+    if (!ciphertext.empty()) {
+        std::copy(ciphertext.begin(), ciphertext.end(),
                   frame.begin() +
                       static_cast<std::ptrdiff_t>(kFrameHeaderSize));
     }
-    std::uint8_t* footer = frame.data() + kFrameHeaderSize + payload.size();
-    write_u64(footer, fnv1a64(payload.data(), payload.size()));
-    write_u64(footer + 8, kPlainFooterMarker);
+    std::copy(tag.begin(), tag.end(), footer);
     return frame;
 }
 
@@ -352,7 +373,8 @@ void append_frame_durable(const std::filesystem::path& path,
 
 }  // namespace
 
-WalRecovery scan_wal(const std::filesystem::path& directory) {
+WalRecovery scan_wal(const std::filesystem::path& directory,
+                     const SecretKey* encryption_key) {
     const std::filesystem::path path = directory / kWalName;
     std::error_code error;
     const bool exists = std::filesystem::exists(path, error);
@@ -414,21 +436,46 @@ WalRecovery scan_wal(const std::filesystem::path& directory) {
         }
         const std::size_t payload_size =
             static_cast<std::size_t>(payload_length);
-        if ((type == kFrameClean && payload_size != 0) ||
-            (type == kFrameData && payload_size == 0)) {
-            corrupt_wal();
-        }
         const std::uint8_t* payload = header + kFrameHeaderSize;
         const std::uint8_t* footer = payload + payload_size;
-        if (read_u64(footer + 8) != kPlainFooterMarker ||
-            read_u64(footer) != fnv1a64(payload, payload_size)) {
-            corrupt_wal();
-        }
-        if (type == kFrameData) {
-            result.last_state.emplace(payload, payload + payload_size);
-            last_record_clean = false;
+        if (encryption_key == nullptr) {
+            if ((type == kFrameClean && payload_size != 0) ||
+                (type == kFrameData && payload_size == 0)) {
+                corrupt_wal();
+            }
+            if (read_u64(footer + 8) != kPlainFooterMarker ||
+                read_u64(footer) != fnv1a64(payload, payload_size)) {
+                corrupt_wal();
+            }
+            if (type == kFrameData) {
+                result.last_state.emplace(payload, payload + payload_size);
+                last_record_clean = false;
+            } else {
+                last_record_clean = true;
+            }
         } else {
-            last_record_clean = true;
+            std::vector<std::uint8_t> plaintext;
+            const std::span<const std::uint8_t> aad(header, 32);
+            const std::span<const std::uint8_t> nonce(header + 32,
+                                                       kAeadNonceBytes);
+            const std::span<const std::uint8_t> ciphertext(payload,
+                                                           payload_size);
+            const std::span<const std::uint8_t> tag(footer, kAeadTagBytes);
+            if (!aead_open(*encryption_key, aad, nonce, ciphertext, tag,
+                           plaintext)) {
+                fail("WRONG_ENCRYPTION_KEY",
+                     "write-ahead log authentication failed");
+            }
+            if ((type == kFrameClean && !plaintext.empty()) ||
+                (type == kFrameData && plaintext.empty())) {
+                corrupt_wal();
+            }
+            if (type == kFrameData) {
+                result.last_state = std::move(plaintext);
+                last_record_clean = false;
+            } else {
+                last_record_clean = true;
+            }
         }
         has_record = true;
         ++expected_sequence;
@@ -466,14 +513,17 @@ void finalize_wal(const std::filesystem::path& directory,
 
 void append_wal_state(const std::filesystem::path& directory,
                       std::uint64_t sequence,
-                      const std::vector<std::uint8_t>& state_payload) {
-    const auto frame = make_frame(kFrameData, sequence, state_payload);
+                      const std::vector<std::uint8_t>& state_payload,
+                      const SecretKey* encryption_key) {
+    const auto frame =
+        make_frame(kFrameData, sequence, state_payload, encryption_key);
     append_frame_durable(directory / kWalName, frame);
 }
 
 void append_wal_clean(const std::filesystem::path& directory,
-                      std::uint64_t sequence) {
-    const auto frame = make_frame(kFrameClean, sequence, {});
+                      std::uint64_t sequence,
+                      const SecretKey* encryption_key) {
+    const auto frame = make_frame(kFrameClean, sequence, {}, encryption_key);
     append_frame_durable(directory / kWalName, frame);
 }
 

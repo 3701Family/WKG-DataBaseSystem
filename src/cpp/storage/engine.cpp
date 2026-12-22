@@ -11,7 +11,8 @@
 
 namespace db_hotpath {
 
-std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory) {
+std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory,
+                                     const SecretKey* encryption_key) {
     if (utf8_directory.empty()) {
         fail("INVALID_ARGUMENT", "data_dir must not be empty");
     }
@@ -46,14 +47,75 @@ std::shared_ptr<Engine> Engine::open(const std::string& utf8_directory) {
         const std::filesystem::path directory = error ? requested : absolute;
         error.clear();
 
+        bool had_entries_before_lock = false;
+        {
+            std::error_code scan_error;
+            std::filesystem::directory_iterator iterator(requested,
+                                                          scan_error);
+            if (scan_error) {
+                fail("IO_ERROR",
+                     "cannot inspect data directory: " + scan_error.message());
+            }
+            const std::filesystem::directory_iterator end;
+            if (iterator != end) {
+                had_entries_before_lock = true;
+            }
+        }
+
         acquired_lock = DirectoryLock::acquire(directory);
         engine = std::shared_ptr<Engine>(new Engine());
         engine->directory = directory;
         engine->lock =
             std::make_unique<DirectoryLock>(std::move(acquired_lock));
-        const WalRecovery recovered = scan_wal(directory);
+
+        const bool marker_exists = encryption_marker_exists(directory);
+        std::error_code inspect_error;
+        const bool snapshot_exists =
+            std::filesystem::exists(directory / "hotpath.snapshot",
+                                    inspect_error);
+        if (inspect_error) {
+            fail("IO_ERROR", "cannot inspect data directory");
+        }
+        const bool wal_exists =
+            std::filesystem::exists(directory / "hotpath.wal", inspect_error);
+        if (inspect_error) {
+            fail("IO_ERROR", "cannot inspect data directory");
+        }
+        if (encryption_key != nullptr) {
+            if (marker_exists) {
+                if (!verify_encryption_marker(directory, *encryption_key)) {
+                    fail("WRONG_ENCRYPTION_KEY",
+                         "encryption key verification failed");
+                }
+                engine->encryption_key_.emplace();
+                engine->encryption_key_->copy_from(*encryption_key);
+                engine->encrypted_ = true;
+            } else if (had_entries_before_lock || snapshot_exists ||
+                       wal_exists) {
+                fail("ENCRYPTION_STATE_MISMATCH",
+                     "cannot enable encryption on an existing plaintext "
+                     "directory");
+            } else {
+                create_encryption_marker(directory, *encryption_key);
+                engine->encryption_key_.emplace();
+                engine->encryption_key_->copy_from(*encryption_key);
+                engine->encrypted_ = true;
+            }
+        } else if (marker_exists) {
+            fail("ENCRYPTION_REQUIRED",
+                 "an encryption key is required for this data directory");
+        }
+
+        const SecretKey* active_key =
+            engine->encrypted_ ? &*engine->encryption_key_ : nullptr;
+        const WalRecovery recovered = scan_wal(directory, active_key);
         if (recovered.last_state.has_value()) {
             deserialize_state(*recovered.last_state, *engine);
+        } else if (engine->encrypted_) {
+            if (snapshot_exists) {
+                fail("INTERNAL_ERROR",
+                     "encrypted storage contains unexpected plaintext data");
+            }
         } else {
             load_snapshot(*engine);
         }
@@ -121,7 +183,8 @@ void Engine::begin() {
 
 void Engine::persist_current_state() {
     const std::vector<std::uint8_t> payload = serialize_state(*this);
-    append_wal_state(directory, wal_next_sequence_, payload);
+    const SecretKey* key = encrypted_ ? &*encryption_key_ : nullptr;
+    append_wal_state(directory, wal_next_sequence_, payload, key);
     ++wal_next_sequence_;
     wal_last_record_clean_ = false;
 }
@@ -260,7 +323,8 @@ void Engine::close() {
             rollback_pending();
         }
         if (!wal_last_record_clean_) {
-            append_wal_clean(directory, wal_next_sequence_);
+            const SecretKey* key = encrypted_ ? &*encryption_key_ : nullptr;
+            append_wal_clean(directory, wal_next_sequence_, key);
             ++wal_next_sequence_;
             wal_last_record_clean_ = true;
         }
@@ -290,6 +354,10 @@ void Engine::shutdown_noexcept() noexcept {
     undo.clear();
     tables.clear();
     indexes.clear();
+    if (encryption_key_.has_value()) {
+        encryption_key_->clear();
+        encryption_key_.reset();
+    }
     if (lock) {
         lock->release();
     }
