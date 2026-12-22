@@ -444,6 +444,7 @@ class Binder:
         self.params = list(params or [])
         self.context = context
         self.privileges = PrivilegeChecker(catalog)
+        self.cte_scopes: list[dict[str, Any]] = []
 
     def _search_path(self) -> tuple[str, ...]:
         if self.context is None:
@@ -482,8 +483,35 @@ class Binder:
         outer_scope: Scope | None = None,
         view_stack: tuple[str, ...] = (),
     ) -> BoundSelect:
+        ctes = getattr(stmt, "ctes", None)
+        if ctes:
+            self.cte_scopes.append({})
+            try:
+                for name, column_names, query in ctes:
+                    plan = self.bind_select(query, outer_scope=None, view_stack=view_stack)
+                    if column_names is not None:
+                        if len(column_names) != len(plan.output_columns):
+                            raise SqlError(
+                                sql_errors.SYNTAX_ERROR,
+                                f'CTE "{name}" column list has the wrong length',
+                            )
+                        plan.output_columns = [
+                            OutputColumn(column_names[i], out.type_code, out.type_name)
+                            for i, out in enumerate(plan.output_columns)
+                        ]
+                    self.cte_scopes[-1][name] = plan
+                builder = _SelectBuilder(self, outer_scope, view_stack)
+                return builder.build(stmt)
+            finally:
+                self.cte_scopes.pop()
         builder = _SelectBuilder(self, outer_scope, view_stack)
         return builder.build(stmt)
+
+    def cte_plan(self, name: str):
+        for scope in reversed(self.cte_scopes):
+            if name in scope:
+                return scope[name]
+        return None
 
     def expand_view(self, name: str, view_stack: tuple[str, ...]) -> BoundSelect:
         if name in view_stack:
@@ -1544,6 +1572,16 @@ class _SelectBuilder:
         from db_service.sql.nodes import JoinExpr, SubqueryRef, TableRef
 
         if isinstance(item, TableRef):
+            if "." not in item.name:
+                plan = self.binder.cte_plan(item.name)
+                if plan is not None:
+                    alias = item.alias or item.name
+                    self._claim_alias(alias)
+                    columns = [
+                        ScopeColumn(alias, out.name, plan.output_types[i], offset + i)
+                        for i, out in enumerate(plan.output_columns)
+                    ]
+                    return DerivedSource(plan, alias), columns
             if item.name.lower().startswith("information_schema."):
                 from db_service.sql.system_catalog import system_view_columns
                 view_columns = system_view_columns(item.name)

@@ -252,3 +252,22 @@ def test_v2_set_operations(v2):
     assert status == 200 and result["rows"] == [[2]]
     status, result = client.execute(admin, "SELECT a FROM s1 EXCEPT SELECT a FROM s2")
     assert status == 200 and result["rows"] == [[1]]
+
+
+def test_v2_nonrecursive_cte(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE people (id INT, name TEXT)")[0] == 200
+    assert client.execute(admin, "INSERT INTO people VALUES (1, 'a'), (2, 'b')")[0] == 200
+    status, result = client.execute(
+        admin,
+        "WITH p (pid, pname) AS (SELECT id, name FROM people) "
+        "SELECT pid, pname FROM p WHERE pid = 2",
+    )
+    assert status == 200 and result["rows"] == [[2, "b"]]
+    status, result = client.execute(
+        admin,
+        "WITH x AS (SELECT id FROM people), y AS (SELECT id FROM x WHERE id = 1) "
+        "SELECT id FROM y",
+    )
+    assert status == 200 and result["rows"] == [[1]]
