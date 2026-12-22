@@ -431,6 +431,10 @@ def cast_value(value: Any, source: SqlType, target: SqlType) -> Any:
         return apply_type_constraints(combined, target)
     if source.code == "DATE" and target.code == "TIMESTAMP_NTZ":
         return datetime(value.year, value.month, value.day)
+    if source.code == "TIMESTAMP" and target.code == "DATE":
+        return value.astimezone().date()
+    if source.code == "TIMESTAMP_NTZ" and target.code == "DATE":
+        return value.date()
     if source.code == "TIMESTAMP" and target.code == "TIMESTAMP_NTZ":
         local = value.astimezone()
         return local.replace(tzinfo=None)

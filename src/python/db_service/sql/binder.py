@@ -770,11 +770,7 @@ class Binder:
             )
         if isinstance(ast, Cast):
             target = resolve_type_spec(ast.type_spec)
-            if isinstance(ast.expr, (Literal, Param)) or (
-                isinstance(ast.expr, FuncCall)
-                and ast.expr.name.lower()
-                in ("current_timestamp", "localtimestamp", "now", "current_date")
-            ):
+            if isinstance(ast.expr, (Literal, Param)):
                 return self._bind_expr(
                     ast.expr,
                     scope,
