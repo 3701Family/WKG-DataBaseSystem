@@ -70,6 +70,9 @@ public:
     [[nodiscard]] bool in_transaction() const noexcept {
         return active_tx_;
     }
+    [[nodiscard]] const std::string& recovery_status() const noexcept {
+        return recovery_status_;
+    }
 
     void ensure_open() const;
     void ensure_active() const;
@@ -78,6 +81,7 @@ public:
     void commit();
     void rollback();
     void close();
+    void checkpoint();
 
     [[nodiscard]] std::shared_ptr<TableStore> create_table(
         std::int64_t table_id, std::vector<TypeCode> column_types);
@@ -113,6 +117,7 @@ public:
     bool closed_ = false;
     bool active_tx_ = false;
     bool rid_highwater_dirty_ = false;
+    std::string recovery_status_ = "clean";
 
 private:
     Engine() = default;
