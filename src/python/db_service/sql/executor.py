@@ -3238,45 +3238,149 @@ class SqlExecutor:
         trigger_scope = Scope(scope_columns)
         values = list(old_tuple) + list(new_tuple)
         new_values = list(new_tuple)
-        body = function.body.strip()
-        body = re.sub(r"(?is)^\s*begin\b", "", body, count=1).strip()
-        body = re.sub(r"(?is)\bend\s*;?\s*$", "", body, count=1).strip()
-        statements = split_statements(body)
-        if self.context is not None:
-            self.context.trigger_depth = depth + 1
-        try:
-            for tokens in statements:
-                if not tokens:
+        tokens = tokenize(function.body)
+        position = 0
+        no_return = object()
+
+        def is_word(word):
+            return (
+                position < len(tokens)
+                and tokens[position].kind == "WORD"
+                and tokens[position].value.lower() == word
+            )
+
+        def is_semicolon():
+            return (
+                position < len(tokens)
+                and tokens[position].kind == "PUNCT"
+                and tokens[position].value == ";"
+            )
+
+        def parse_block(stop_words):
+            nonlocal position
+            statements = []
+            while position < len(tokens):
+                if is_semicolon():
+                    position += 1
                     continue
-                first = tokens[0].value.lower() if tokens[0].kind == "WORD" else ""
-                if first in ("begin", "end", "declare"):
+                token = tokens[position]
+                if token.kind != "WORD":
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "unsupported trigger statement")
+                word = token.value.lower()
+                if word in stop_words:
+                    break
+                if word in ("begin", "declare", "null"):
+                    position += 1
                     continue
-                if first == "return":
-                    target = tokens[1].value.lower() if len(tokens) > 1 and tokens[1].kind == "WORD" else "new"
+                if word == "if":
+                    position += 1
+                    condition_start = position
+                    while position < len(tokens) and not is_word("then"):
+                        position += 1
+                    if position >= len(tokens):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "IF is missing THEN")
+                    condition = tokens[condition_start:position]
+                    position += 1
+                    branches = [(condition, parse_block({"elsif", "else", "end"}))]
+                    while is_word("elsif"):
+                        position += 1
+                        condition_start = position
+                        while position < len(tokens) and not is_word("then"):
+                            position += 1
+                        if position >= len(tokens):
+                            raise SqlError(sql_errors.SYNTAX_ERROR, "ELSIF is missing THEN")
+                        condition = tokens[condition_start:position]
+                        position += 1
+                        branches.append((condition, parse_block({"elsif", "else", "end"})))
+                    else_statements = []
+                    if is_word("else"):
+                        position += 1
+                        else_statements = parse_block({"end"})
+                    if not is_word("end"):
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "IF is missing END IF")
+                    position += 1
+                    if is_word("if"):
+                        position += 1
+                    statements.append(("if", branches, else_statements))
+                    continue
+                if word in ("elsif", "else"):
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "unexpected branch keyword")
+                start = position
+                while position < len(tokens) and not is_semicolon():
+                    position += 1
+                statement_tokens = tokens[start:position]
+                if is_semicolon():
+                    position += 1
+                if word == "return":
+                    target = (
+                        statement_tokens[1].value.lower()
+                        if len(statement_tokens) > 1 and statement_tokens[1].kind == "WORD"
+                        else "new"
+                    )
+                    statements.append(("return", target))
+                elif word in ("new", "old"):
+                    statements.append(("assign", statement_tokens))
+                elif word == "raise":
+                    statements.append(("raise", statement_tokens))
+                elif word == "end":
+                    break
+                else:
+                    raise SqlError(
+                        sql_errors.FEATURE_NOT_SUPPORTED,
+                        "unsupported statement in trigger function",
+                    )
+            return statements
+
+        program = parse_block({"end"})
+
+        def bind_tokens(expr_tokens, expected):
+            ast = parse_expression(expr_tokens)
+            binder = Binder(self.catalog, [], self.context)
+            return binder._bind_expr(
+                ast, trigger_scope, expected=expected,
+                allow_aggregate=False, select_ctx=None,
+                view_stack=(), allow_columns=True,
+            )
+
+        def execute_block(statements):
+            for statement in statements:
+                kind = statement[0]
+                if kind == "if":
+                    _, branches, else_statements = statement
+                    env = EvalEnv(tuple(list(old_tuple) + new_values))
+                    chosen = None
+                    for condition_tokens, body_statements in branches:
+                        if self._eval(bind_tokens(condition_tokens, BOOL_TYPE), env) is True:
+                            chosen = execute_block(body_statements)
+                            break
+                    if chosen is None:
+                        chosen = execute_block(else_statements)
+                    if chosen is not no_return:
+                        return chosen
+                elif kind == "return":
+                    target = statement[1]
                     if target == "null":
                         return None
                     if target == "old":
                         return tuple(old_tuple) if old_row is not None else None
-                    values = list(old_tuple) + new_values
                     return tuple(new_values)
-                if first == "raise":
+                elif kind == "raise":
                     message = next(
-                        (str(token.value) for token in tokens if token.kind == "STRING"),
+                        (str(token.value) for token in statement[1] if token.kind == "STRING"),
                         "trigger raised an exception",
                     )
                     raise SqlError("P0001", message)
-                if (
-                    first in ("new", "old")
-                    and len(tokens) >= 5
-                    and tokens[1].value == "."
-                    and tokens[2].kind == "WORD"
-                ):
-                    column_name = tokens[2].value
+                elif kind == "assign":
+                    stmt_tokens = statement[1]
+                    first = stmt_tokens[0].value.lower()
                     if first == "old":
                         raise SqlError(
                             sql_errors.FEATURE_NOT_SUPPORTED,
                             "assignments to OLD are not supported",
                         )
+                    if len(stmt_tokens) < 5 or stmt_tokens[1].value != "." or stmt_tokens[2].kind != "WORD":
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "invalid trigger assignment")
+                    column_name = stmt_tokens[2].value
                     try:
                         column_index = table.column_index(column_name)
                     except KeyError:
@@ -3285,35 +3389,28 @@ class SqlExecutor:
                             f'column "{column_name}" does not exist',
                         ) from None
                     expr_start = 4
-                    if tokens[3].value == ":" and len(tokens) > 4 and tokens[4].value == "=":
+                    if stmt_tokens[3].value == ":" and len(stmt_tokens) > 4 and stmt_tokens[4].value == "=":
                         expr_start = 5
-                    elif tokens[3].value != "=":
-                        raise SqlError(
-                            sql_errors.SYNTAX_ERROR,
-                            "expected = or := in trigger assignment",
-                        )
-                    expr_ast = parse_expression(tokens[expr_start:])
-                    binder = Binder(self.catalog, [], self.context)
-                    bound = binder._bind_expr(
-                        expr_ast,
-                        trigger_scope,
-                        expected=sql_type_from_column(table.columns[column_index]),
-                        allow_aggregate=False,
-                        select_ctx=None,
-                        view_stack=(),
-                        allow_columns=True,
+                    elif stmt_tokens[3].value != "=":
+                        raise SqlError(sql_errors.SYNTAX_ERROR, "expected = or := in trigger assignment")
+                    bound = bind_tokens(
+                        stmt_tokens[expr_start:],
+                        sql_type_from_column(table.columns[column_index]),
                     )
                     new_values[column_index] = self._eval(
                         bound, EvalEnv(tuple(list(old_tuple) + new_values))
                     )
-                    continue
-                raise SqlError(
-                    sql_errors.FEATURE_NOT_SUPPORTED,
-                    "unsupported statement in trigger function",
-                )
+            return no_return
+
+        if self.context is not None:
+            self.context.trigger_depth = depth + 1
+        try:
+            result = execute_block(program)
         finally:
             if self.context is not None:
                 self.context.trigger_depth = depth
+        if result is not no_return:
+            return result
         if new_row is None:
             return tuple(old_tuple) if old_row is not None else None
         return tuple(new_values)
