@@ -3,9 +3,14 @@ from __future__ import annotations
 import io
 import socket
 
-from db_cli.__main__ import main
+from db_cli.__main__ import build_parser, main
 from db_cli.client import QueryClient
 from db_cli.repl import WkgShell
+
+
+def test_cli_default_port_is_12224():
+    assert build_parser().parse_args([]).port == 12224
+    assert QueryClient().port == 12224
 
 
 def _run_cli(host, port, text, *extra_args):

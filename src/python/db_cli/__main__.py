@@ -21,7 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Interactive command-line client for the WKG HTTP/JSON database service",
     )
     parser.add_argument("--host", default="127.0.0.1", help="database service host")
-    parser.add_argument("--port", type=int, default=8000, help="database service port")
+    parser.add_argument("--port", type=int, default=12224, help="database service port")
     parser.add_argument(
         "--max-rows",
         type=int,

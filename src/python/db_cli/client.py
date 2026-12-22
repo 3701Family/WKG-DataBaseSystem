@@ -43,7 +43,7 @@ class QueryClient:
     def __init__(
         self,
         host: str = "127.0.0.1",
-        port: int = 8000,
+        port: int = 12224,
         *,
         timeout: float | None = None,
     ) -> None:
