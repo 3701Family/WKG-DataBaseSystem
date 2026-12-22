@@ -2536,6 +2536,16 @@ class SqlExecutor:
                 if obj not in self.catalog.schemas:
                     raise SqlError(sql_errors.UNDEFINED_OBJECT, f'schema "{obj}" does not exist')
                 owner = self.catalog.schemas[obj].owner
+            elif object_type == "function":
+                candidates = []
+                if obj in self.catalog.functions:
+                    candidates.append(self.catalog.functions[obj])
+                candidates.extend(
+                    item for item in self.catalog.function_overloads if item.name == obj
+                )
+                if not candidates:
+                    raise SqlError(sql_errors.UNDEFINED_FUNCTION, f'function "{obj}" does not exist')
+                owner = candidates[0].owner
             elif object_type == "key":
                 provider = self.context.column_keys if self.context is not None else None
                 # A key grant may be configured before the key is loaded; no owner.
