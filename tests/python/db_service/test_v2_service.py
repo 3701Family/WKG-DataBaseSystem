@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+
+import pytest
+
+from db_service.config import Config
+from db_service.service import DatabaseService
+
+
+class V2Client:
+    def __init__(self, port: int) -> None:
+        self.port = port
+
+    def request(self, method: str, path: str, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            response = conn.getresponse()
+            payload = response.read()
+            return response.status, json.loads(payload.decode("utf-8")) if payload else None
+        finally:
+            conn.close()
+
+    def login(self, username: str, password: str):
+        return self.request(
+            "POST", "/api/v2/sessions",
+            {"username": username, "password": password},
+        )
+
+    def execute(self, sid: str, sql: str, params=None):
+        body = {"sql": sql}
+        if params is not None:
+            body["params"] = params
+        return self.request(
+            "POST", f"/api/v2/sessions/{sid}/execute", body
+        )
+
+
+@pytest.fixture
+def v2(db_dir):
+    key = base64.b64encode(bytes(range(32))).decode("ascii")
+    config = Config(
+        host="127.0.0.1", port=0,
+        data_dir=os.path.join(db_dir, "data"),
+        bootstrap_admin_username="admin",
+        bootstrap_admin_password="admin-pw",
+        column_keys={"test-key": key},
+    )
+    service = DatabaseService(config)
+    service.start()
+    service.start_http()
+    try:
+        yield service, V2Client(service.http_server.port)
+    finally:
+        service.stop()
+
+
+def test_v2_health_auth_privileges_and_default_legacy_off(v2):
+    service, client = v2
+    status, health = client.request("GET", "/api/v2/health")
+    assert status == 200
+    assert health["protocol_version"] == 2
+    assert health["recovery_status"] in ("clean", "recovered")
+    assert health["capabilities"]["crash_recovery"] is True
+    assert health["capabilities"]["savepoints"] is True
+    assert health["capabilities"]["auth"] is True
+    assert len(health["capabilities"]) == 13
+    assert client.request("GET", "/api/v1/health")[0] == 404
+
+    status, error = client.login("admin", "wrong")
+    assert status == 401
+    assert error["error"]["code"] == "AUTH_FAILED"
+    assert error["error"]["sqlstate"] == "28P01"
+    status, login = client.login("admin", "admin-pw")
+    assert status == 201
+    assert login["current_user"] == "admin"
+    assert "wkg_admin" in login["roles"]
+    admin = login["session_id"]
+    assert client.execute(admin, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")[0] == 200
+    assert client.execute(admin, "INSERT INTO t VALUES (1, 'a')")[0] == 200
+    assert client.execute(admin, "CREATE ROLE reader")[0] == 200
+    assert client.execute(admin, "CREATE USER bob PASSWORD 'bob-pw'")[0] == 200
+    assert client.execute(admin, "GRANT SELECT ON TABLE t TO reader")[0] == 200
+    assert client.execute(admin, "GRANT reader TO bob")[0] == 200
+
+    status, bob_login = client.login("bob", "bob-pw")
+    assert status == 201
+    bob = bob_login["session_id"]
+    status, result = client.execute(bob, "SELECT id FROM t")
+    assert status == 200 and result["rows"] == [[1]]
+    status, error = client.execute(bob, "INSERT INTO t VALUES (2, 'b')")
+    assert status == 400
+    assert error["error"]["code"] == "SQL_ERROR"
+    assert error["error"]["sqlstate"] == "42501"
+    assert error["error"]["tx_state"] == "none"
+
+
+def test_v2_savepoint_sequence_and_read_only(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE t (id INT PRIMARY KEY)")[0] == 200
+    assert client.execute(admin, "INSERT INTO t VALUES (1)")[0] == 200
+    assert client.execute(admin, "BEGIN")[1]["tx_state"] == "active"
+    assert client.execute(admin, "INSERT INTO t VALUES (2)")[0] == 200
+    assert client.execute(admin, "SAVEPOINT s1")[0] == 200
+    assert client.execute(admin, "INSERT INTO t VALUES (3)")[0] == 200
+    assert client.execute(admin, "ROLLBACK TO SAVEPOINT s1")[1]["tx_state"] == "active"
+    status, result = client.execute(admin, "SELECT id FROM t ORDER BY id")
+    assert result["rows"] == [[1], [2]]
+    assert client.execute(admin, "RELEASE SAVEPOINT s1")[0] == 200
+    assert client.execute(admin, "COMMIT")[1]["tx_state"] == "none"
+
+    assert client.execute(admin, "CREATE SEQUENCE seq START WITH 5")[0] == 200
+    assert client.execute(admin, "BEGIN")[0] == 200
+    assert client.execute(admin, "SELECT nextval('seq')")[1]["rows"] == [[5]]
+    assert client.execute(admin, "ROLLBACK")[1]["tx_state"] == "none"
+    # nextval allocations survive transaction rollback.
+    assert client.execute(admin, "SELECT nextval('seq')")[1]["rows"] == [[6]]
+    assert client.execute(admin, "SELECT currval('seq')")[1]["rows"] == [[6]]
+
+    assert client.execute(admin, "BEGIN")[0] == 200
+    assert client.execute(admin, "SET TRANSACTION READ ONLY")[0] == 200
+    status, error = client.execute(admin, "INSERT INTO t VALUES (9)")
+    assert status == 400
+    assert error["error"]["sqlstate"] == "25006"
+    assert error["error"]["tx_state"] == "aborted"
+    assert client.execute(admin, "ROLLBACK")[1]["tx_state"] == "none"
+
+
+def test_v2_column_encryption_roundtrip(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    status, result = client.execute(
+        admin, "SELECT encrypt('test-key', 'secret')"
+    )
+    assert status == 200
+    ciphertext = result["rows"][0][0]
+    status, result = client.execute(
+        admin, "SELECT decrypt('test-key', $1)", [ciphertext]
+    )
+    assert status == 200
+    assert result["rows"] == [["secret"]]
+    status, error = client.execute(admin, "SELECT decrypt('test-key', $1)", ["AAAA"])
+    assert status == 400
+    assert error["error"]["sqlstate"] == "22000"

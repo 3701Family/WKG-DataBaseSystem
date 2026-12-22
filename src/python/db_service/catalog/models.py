@@ -92,6 +92,7 @@ class TableDef:
     uniques: list[UniqueDef] = field(default_factory=list)
     foreign_keys: list[ForeignKeyDef] = field(default_factory=list)
     checks: list[CheckDef] = field(default_factory=list)
+    owner: str = "wkg_admin"
 
     def to_dict(self) -> dict:
         return {
@@ -102,6 +103,7 @@ class TableDef:
             "uniques": [item.to_dict() for item in self.uniques],
             "foreign_keys": [item.to_dict() for item in self.foreign_keys],
             "checks": [item.to_dict() for item in self.checks],
+            "owner": self.owner,
         }
 
     @property
@@ -161,9 +163,137 @@ class IndexDef:
 class ViewDef:
     name: str
     definition_sql: str
+    owner: str = "wkg_admin"
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "definition_sql": self.definition_sql}
+        return {
+            "name": self.name,
+            "definition_sql": self.definition_sql,
+            "owner": self.owner,
+        }
+
+
+@dataclass
+class SchemaDef:
+    name: str
+    owner: str = "wkg_admin"
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "owner": self.owner}
+
+
+@dataclass
+class RoleDef:
+    name: str
+    can_login: bool = False
+    password_hash: str | None = None
+    disabled: bool = False
+    superuser: bool = False
+    memberships: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "can_login": self.can_login,
+            "password_hash": self.password_hash,
+            "disabled": self.disabled,
+            "superuser": self.superuser,
+            "memberships": list(self.memberships),
+        }
+
+
+@dataclass
+class GrantDef:
+    grantee: str
+    privilege: str
+    object_type: str
+    object_name: str
+    grant_option: bool = False
+    grantor: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "grantee": self.grantee,
+            "privilege": self.privilege,
+            "object_type": self.object_type,
+            "object_name": self.object_name,
+            "grant_option": self.grant_option,
+            "grantor": self.grantor,
+        }
+
+
+@dataclass
+class SequenceDef:
+    name: str
+    start_value: int = 1
+    increment: int = 1
+    min_value: int = 1
+    max_value: int = 2**63 - 1
+    cycle: bool = False
+    next_value: int = 1
+    owner: str = "wkg_admin"
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "start_value": self.start_value,
+            "increment": self.increment,
+            "min_value": self.min_value,
+            "max_value": self.max_value,
+            "cycle": self.cycle,
+            "next_value": self.next_value,
+            "owner": self.owner,
+        }
+
+
+@dataclass
+class FunctionDef:
+    name: str
+    args: list[tuple[str, str, str | None]]  # (arg name, type SQL text, default SQL or None)
+    return_type: str
+    language: str
+    body: str
+    volatility: str = "VOLATILE"
+    security: str = "INVOKER"
+    owner: str = "wkg_admin"
+
+    @property
+    def signature(self) -> str:
+        return f"{self.name}({','.join(arg[1] for arg in self.args)})"
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "args": [list(arg) for arg in self.args],
+            "return_type": self.return_type,
+            "language": self.language,
+            "body": self.body,
+            "volatility": self.volatility,
+            "security": self.security,
+            "owner": self.owner,
+        }
+
+
+@dataclass
+class TriggerDef:
+    name: str
+    table_name: str
+    timing: str  # BEFORE / AFTER
+    events: list[str]  # INSERT / UPDATE / DELETE
+    orientation: str  # ROW / STATEMENT
+    function_name: str
+    owner: str = "wkg_admin"
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "table_name": self.table_name,
+            "timing": self.timing,
+            "events": list(self.events),
+            "orientation": self.orientation,
+            "function_name": self.function_name,
+            "owner": self.owner,
+        }
 
 
 @dataclass
@@ -173,9 +303,19 @@ class Catalog:
     tables: dict[str, TableDef] = field(default_factory=dict)
     indexes: dict[str, IndexDef] = field(default_factory=dict)
     views: dict[str, ViewDef] = field(default_factory=dict)
+    schemas: dict[str, SchemaDef] = field(
+        default_factory=lambda: {"public": SchemaDef("public")}
+    )
+    roles: dict[str, RoleDef] = field(
+        default_factory=lambda: {"wkg_admin": RoleDef("wkg_admin", superuser=True)}
+    )
+    grants: list[GrantDef] = field(default_factory=list)
+    sequences: dict[str, SequenceDef] = field(default_factory=dict)
+    functions: dict[str, FunctionDef] = field(default_factory=dict)
+    triggers: dict[str, TriggerDef] = field(default_factory=dict)
     next_table_id: int = 2
     next_index_id: int = 1
-    version: int = 1
+    version: int = 2
     dict_rid: int | None = None
 
     def table_by_id(self, table_id: int) -> TableDef | None:
@@ -200,6 +340,41 @@ class Catalog:
             return "view"
         return None
 
+    def resolve_relation(
+        self, name: str, search_path: tuple[str, ...] | list[str] = ("public",)
+    ) -> str | None:
+        if "." in name:
+            return name if self.relation_kind(name) is not None else None
+        for schema in search_path:
+            candidate = name if schema == "public" else f"{schema}.{name}"
+            if self.relation_kind(candidate) is not None:
+                return candidate
+        return None
+
+    def resolve_sequence(
+        self, name: str, search_path: tuple[str, ...] | list[str] = ("public",)
+    ) -> str | None:
+        if "." in name:
+            return name if name in self.sequences else None
+        for schema in search_path:
+            candidate = name if schema == "public" else f"{schema}.{name}"
+            if candidate in self.sequences:
+                return candidate
+        return None
+
+    def qualify_new(self, name: str, search_path: tuple[str, ...] | list[str]) -> str:
+        if "." in name:
+            return name
+        schemas = [item for item in search_path if item in self.schemas]
+        schema = schemas[0] if schemas else "public"
+        return name if schema == "public" else f"{schema}.{name}"
+
+    def schema_of(self, name: str) -> str:
+        return name.split(".", 1)[0] if "." in name else "public"
+
+    def local_name(self, name: str) -> str:
+        return name.split(".", 1)[1] if "." in name else name
+
     def table_names(self) -> list[str]:
         return list(self.tables)
 
@@ -220,6 +395,12 @@ class Catalog:
         self.tables = other.tables
         self.indexes = other.indexes
         self.views = other.views
+        self.schemas = other.schemas
+        self.roles = other.roles
+        self.grants = other.grants
+        self.sequences = other.sequences
+        self.functions = other.functions
+        self.triggers = other.triggers
         self.next_table_id = other.next_table_id
         self.next_index_id = other.next_index_id
         self.version = other.version
@@ -242,5 +423,17 @@ class Catalog:
             "views": [
                 self.views[name].to_dict()
                 for name in sorted(self.views)
+            ],
+            "schemas": [self.schemas[name].to_dict() for name in sorted(self.schemas)],
+            "roles": [self.roles[name].to_dict() for name in sorted(self.roles)],
+            "grants": [item.to_dict() for item in self.grants],
+            "sequences": [
+                self.sequences[name].to_dict() for name in sorted(self.sequences)
+            ],
+            "functions": [
+                self.functions[name].to_dict() for name in sorted(self.functions)
+            ],
+            "triggers": [
+                self.triggers[name].to_dict() for name in sorted(self.triggers)
             ],
         }

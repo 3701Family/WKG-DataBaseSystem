@@ -16,7 +16,7 @@ def assert_error(code, callable_, *args, **kwargs):
 
 
 def test_module_metadata_and_sort_field_properties():
-    assert db_hotpath.API_VERSION == 1
+    assert db_hotpath.API_VERSION == 2
     assert isinstance(db_hotpath.ENGINE_VERSION, str)
 
     default = SortField()

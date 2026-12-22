@@ -37,7 +37,14 @@ def live_service(db_dir):
     from db_service.service import DatabaseService
 
     service = DatabaseService(
-        Config(host="127.0.0.1", port=0, data_dir=os.path.join(db_dir, "data"))
+        Config(
+            host="127.0.0.1",
+            port=0,
+            data_dir=os.path.join(db_dir, "data"),
+            bootstrap_admin_username="admin",
+            bootstrap_admin_password="admin",
+            enable_v1_legacy=True,
+        )
     )
     service.start()
     service.start_http()

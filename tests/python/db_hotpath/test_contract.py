@@ -17,7 +17,8 @@ def assert_error(code, callable_, *args, **kwargs):
 
 
 def test_public_api_matches_the_typed_contract():
-    assert db_hotpath.API_VERSION == 1
+    assert db_hotpath.API_VERSION == 2
+    assert "crash_recovery" in db_hotpath.CAPABILITIES
     assert isinstance(db_hotpath.ENGINE_VERSION, str)
     assert db_hotpath.ENGINE_VERSION
     assert issubclass(db_hotpath.HotpathError, Exception)

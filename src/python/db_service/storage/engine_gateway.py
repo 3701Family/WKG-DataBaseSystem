@@ -18,10 +18,16 @@ from db_service.common.errors import FatalStorageError, SqlError
 from db_service.storage.handle_registry import HandleRegistry
 from db_service.storage.hotpath_error_map import translate_hotpath_error
 
-if getattr(_hotpath, "API_VERSION", None) != 1:
+if getattr(_hotpath, "API_VERSION", None) != 2:
     raise ImportError(
-        "db_hotpath API_VERSION must be 1, got "
+        "db_hotpath API_VERSION must be 2 (WAL/recovery capable), got "
         f"{getattr(_hotpath, 'API_VERSION', None)!r}"
+    )
+
+_CAPABILITIES = tuple(getattr(_hotpath, "CAPABILITIES", ()))
+if "crash_recovery" not in _CAPABILITIES:
+    raise ImportError(
+        "db_hotpath API v2 build does not advertise required crash_recovery"
     )
 
 _HotpathError = _hotpath.HotpathError
@@ -51,9 +57,27 @@ class EngineGateway:
         data_dir: str,
         *,
         on_fatal: Callable[[str], None] | None = None,
+        encryption_key: bytes | None = None,
     ) -> "EngineGateway":
-        engine = _hotpath.Engine.open(str(data_dir))
+        engine = _hotpath.Engine.open(
+            str(data_dir), encryption_key=encryption_key
+        )
         return cls(engine, on_fatal=on_fatal)
+
+    @staticmethod
+    def hotpath_capabilities() -> tuple[str, ...]:
+        return _CAPABILITIES
+
+    @property
+    def recovery_status(self) -> str:
+        return str(self._engine.recovery_status)
+
+    @property
+    def is_encrypted(self) -> bool:
+        return bool(self._engine.is_encrypted)
+
+    def checkpoint(self) -> None:
+        self._run("checkpoint", lambda: self._engine.checkpoint())
 
     @property
     def handles(self) -> HandleRegistry:

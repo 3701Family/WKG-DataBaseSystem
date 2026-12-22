@@ -244,6 +244,35 @@ void Engine::close() {
     shutdown_noexcept();
 }
 
+void Engine::checkpoint() {
+    ensure_open();
+    if (active_tx_) {
+        fail("TRANSACTION_ALREADY_ACTIVE",
+             "cannot checkpoint while a transaction is active");
+    }
+    try {
+        // Every commit already writes a fully flushed snapshot.  checkpoint()
+        // rewrites that durable image explicitly; it never persists an active
+        // transaction or exposes uncommitted data.
+        write_snapshot(*this);
+    } catch (const HotpathError& exception) {
+        const std::string code = exception.code();
+        const std::string message = exception.message();
+        shutdown_noexcept();
+        throw HotpathError(code, "checkpoint failed: " + message);
+    } catch (const std::bad_alloc&) {
+        shutdown_noexcept();
+        fail("RESOURCE_EXHAUSTED", "checkpoint failed: memory allocation error");
+    } catch (const std::exception& exception) {
+        const std::string message = exception.what();
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "checkpoint failed: " + message);
+    } catch (...) {
+        shutdown_noexcept();
+        fail("INTERNAL_ERROR", "checkpoint failed with an unknown error");
+    }
+}
+
 void Engine::shutdown_noexcept() noexcept {
     closed_ = true;
     active_tx_ = false;

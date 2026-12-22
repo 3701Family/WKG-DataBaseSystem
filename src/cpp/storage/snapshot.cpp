@@ -422,6 +422,25 @@ void atomic_replace_file(const std::filesystem::path& source,
 #endif
 }
 
+void sync_directory(const std::filesystem::path& directory) {
+#ifndef _WIN32
+    const int descriptor = ::open(directory.c_str(), O_RDONLY);
+    if (descriptor < 0) {
+        fail("IO_ERROR", "cannot open data directory for sync: " +
+                             system_error_text(errno));
+    }
+    const int result = ::fsync(descriptor);
+    const int error = errno;
+    ::close(descriptor);
+    if (result != 0 && error != EINVAL && error != ENOTSUP) {
+        fail("IO_ERROR", "cannot sync data directory: " +
+                             system_error_text(error));
+    }
+#else
+    (void)directory;
+#endif
+}
+
 void remove_file_noexcept(const std::filesystem::path& path) noexcept {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -540,6 +559,27 @@ void DirectoryLock::release() noexcept {
 }
 
 void load_snapshot(Engine& engine) {
+    const std::filesystem::path temporary =
+        engine.directory / kTemporarySnapshotName;
+    std::error_code temporary_error;
+    const bool temporary_exists =
+        std::filesystem::exists(temporary, temporary_error);
+    if (temporary_error) {
+        fail("IO_ERROR", "cannot inspect temporary snapshot: " +
+                             temporary_error.message());
+    }
+    if (temporary_exists) {
+        // A temporary file can only be a snapshot write that did not reach
+        // its atomic replacement.  The previous committed snapshot (if any)
+        // remains valid; discard only the uncommitted temp image.
+        std::filesystem::remove(temporary, temporary_error);
+        if (temporary_error) {
+            fail("IO_ERROR", "cannot remove temporary snapshot: " +
+                                 temporary_error.message());
+        }
+        sync_directory(engine.directory);
+        engine.recovery_status_ = "recovered";
+    }
     const std::filesystem::path path = engine.directory / kSnapshotName;
     std::error_code error;
     const bool exists = std::filesystem::exists(path, error);
@@ -768,6 +808,7 @@ void write_snapshot(const Engine& engine) {
     try {
         write_snapshot_file(temporary, writer.bytes());
         atomic_replace_file(temporary, final_path);
+        sync_directory(engine.directory);
     } catch (...) {
         remove_file_noexcept(temporary);
         throw;

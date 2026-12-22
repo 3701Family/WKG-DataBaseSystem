@@ -80,6 +80,25 @@ def validate_create_session(payload: Any) -> str | None:
     return name
 
 
+def validate_create_session_v2(payload: Any) -> dict[str, Any]:
+    obj = _require_object(payload)
+    _check_unknown(obj, {"username", "password", "client_name"})
+    username = obj.get("username")
+    if not isinstance(username, str) or not username:
+        raise ProtocolError('field "username" must be a non-empty string')
+    password = obj.get("password")
+    if not isinstance(password, str) or not password:
+        raise ProtocolError('field "password" must be a non-empty string')
+    client_name = None
+    if "client_name" in obj:
+        client_name = obj["client_name"]
+        if not isinstance(client_name, str):
+            raise ProtocolError('field "client_name" must be a string')
+        if len(client_name) > 100:
+            raise ProtocolError('field "client_name" must be at most 100 characters')
+    return {"username": username, "password": password, "client_name": client_name}
+
+
 def validate_execute(payload: Any, config: Config) -> dict:
     obj = _require_object(payload)
     _check_unknown(obj, _EXECUTE_FIELDS)

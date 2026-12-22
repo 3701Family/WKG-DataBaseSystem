@@ -24,7 +24,11 @@ from db_service.catalog.models import (
     CheckDef,
     ColumnDef,
     ForeignKeyDef,
+    GrantDef,
     IndexDef,
+    RoleDef,
+    SchemaDef,
+    SequenceDef,
     TableDef,
     UniqueDef,
     ViewDef,
@@ -32,6 +36,7 @@ from db_service.catalog.models import (
 from db_service.common.errors import SqlError
 from db_service.result.encoder import ExecutionResult, OutputColumn
 from db_service.sql import sql_errors
+from db_service.sql.context import ExecutionContext
 from db_service.sql.binder import (
     AggregateSpec,
     Binder,
@@ -43,6 +48,7 @@ from db_service.sql.binder import (
     BoundConst,
     BoundCurrentDate,
     BoundCurrentTimestamp,
+    BoundSpecialFunc,
     BoundExists,
     BoundInList,
     BoundInSubquery,
@@ -71,22 +77,36 @@ from db_service.sql.lexer import tokenize
 from db_service.sql.parser import parse_expression
 from db_service.sql.planner import IndexScanPlan, Planner
 from db_service.sql.nodes import (
+    AlterTableStmt,
     CheckConstraint,
+    CreateFunctionStmt,
     CreateIndexStmt,
+    CreateSchemaStmt,
+    CreateSequenceStmt,
     CreateTableStmt,
+    CreateTriggerStmt,
     CreateViewStmt,
     DefaultExpr,
     DeleteStmt,
+    DropFunctionStmt,
     DropIndexStmt,
+    DropSchemaStmt,
+    DropSequenceStmt,
     DropTableStmt,
+    DropTriggerStmt,
     DropViewStmt,
     ForeignKeyConstraint,
+    GrantStmt,
     InsertStmt,
     PrimaryKeyConstraint,
+    RoleStmt,
+    SavepointStmt,
     SelectStmt,
+    SetStmt,
     UniqueConstraint,
     UpdateStmt,
 )
+from db_service.security.privileges import PrivilegeChecker
 from db_service.sql.type_system import (
     BOOL_TYPE,
     DATE_TYPE,
@@ -120,12 +140,29 @@ class SqlExecutor:
         self.gateway = gateway
         self.index_maintainer = IndexMaintainer(gateway)
         self.planner = Planner(catalog)
+        self.context: ExecutionContext | None = None
+        self._privileges = PrivilegeChecker(catalog)
 
     # -- entry point ---------------------------------------------------
     def execute(self, ast: Any, params: list[Any] | None = None) -> ExecutionResult:
         params = list(params or [])
+        if self.context is not None and self.context.read_only and isinstance(
+            ast,
+            (
+                InsertStmt, UpdateStmt, DeleteStmt, CreateTableStmt,
+                CreateIndexStmt, DropTableStmt, DropIndexStmt, CreateViewStmt,
+                DropViewStmt, AlterTableStmt, CreateSchemaStmt, DropSchemaStmt,
+                RoleStmt, GrantStmt, CreateSequenceStmt, DropSequenceStmt,
+                CreateFunctionStmt, DropFunctionStmt, CreateTriggerStmt,
+                DropTriggerStmt,
+            ),
+        ):
+            raise SqlError(
+                sql_errors.READ_ONLY_SQL_TRANSACTION,
+                "cannot execute write operation in a read-only transaction",
+            )
         if isinstance(ast, SelectStmt):
-            binder = Binder(self.catalog, params)
+            binder = Binder(self.catalog, params, self.context)
             bound = binder.bind_select(ast)
             self.planner.plan(bound)
             rows = self._execute_select(bound)
@@ -139,10 +176,13 @@ class SqlExecutor:
                 affected_rows=None,
             )
         if isinstance(ast, InsertStmt):
+            self._authorize_table(ast.table, "INSERT")
             return self._execute_insert(ast, params)
         if isinstance(ast, UpdateStmt):
+            self._authorize_table(ast.table, "UPDATE")
             return self._execute_update(ast, params)
         if isinstance(ast, DeleteStmt):
+            self._authorize_table(ast.table, "DELETE")
             return self._execute_delete(ast, params)
         if isinstance(ast, CreateTableStmt):
             return self._execute_create_table(ast)
@@ -156,6 +196,28 @@ class SqlExecutor:
             return self._execute_create_view(ast)
         if isinstance(ast, DropViewStmt):
             return self._execute_drop_view(ast)
+        if isinstance(ast, CreateSchemaStmt):
+            return self._execute_create_schema(ast)
+        if isinstance(ast, DropSchemaStmt):
+            return self._execute_drop_schema(ast)
+        if isinstance(ast, RoleStmt):
+            return self._execute_role(ast)
+        if isinstance(ast, GrantStmt):
+            return self._execute_grant(ast)
+        if isinstance(ast, CreateSequenceStmt):
+            return self._execute_create_sequence(ast)
+        if isinstance(ast, DropSequenceStmt):
+            return self._execute_drop_sequence(ast)
+        if isinstance(ast, AlterTableStmt):
+            return self._execute_alter_table(ast)
+        if isinstance(ast, CreateFunctionStmt):
+            return self._execute_create_function(ast)
+        if isinstance(ast, DropFunctionStmt):
+            return self._execute_drop_function(ast)
+        if isinstance(ast, CreateTriggerStmt):
+            return self._execute_create_trigger(ast)
+        if isinstance(ast, DropTriggerStmt):
+            return self._execute_drop_trigger(ast)
         raise SqlError(
             sql_errors.FEATURE_NOT_SUPPORTED,
             f"statement type {type(ast).__name__} is not supported",
@@ -486,6 +548,8 @@ class SqlExecutor:
             if expr.with_tz:
                 return now
             return now.replace(tzinfo=None)
+        if isinstance(expr, BoundSpecialFunc):
+            return self._eval_special_func(expr, env)
         if isinstance(expr, BoundScalarSubquery):
             rows = self._execute_select(expr.select, env)
             if not rows:
@@ -500,6 +564,95 @@ class SqlExecutor:
             rows = self._execute_select(expr.select, env)
             return bool(rows)
         raise RuntimeError(f"cannot evaluate bound expression {type(expr).__name__}")
+
+    def _eval_special_func(self, expr: BoundSpecialFunc, env: EvalEnv) -> Any:
+        values = [self._eval(arg, env) for arg in expr.args]
+        if any(value is None for value in values):
+            return None
+        name = expr.name
+        if name in ("nextval", "currval"):
+            raw_name = str(values[0])
+            search_path = (
+                self.context.search_path if self.context is not None else ("public",)
+            )
+            resolved = self.catalog.resolve_sequence(raw_name, search_path)
+            if resolved is None:
+                raise SqlError(
+                    sql_errors.UNDEFINED_OBJECT,
+                    f'sequence "{raw_name}" does not exist',
+                )
+            seq = self.catalog.sequences[resolved]
+            if name == "nextval" and self.context is not None and self.context.read_only:
+                raise SqlError(
+                    sql_errors.READ_ONLY_SQL_TRANSACTION,
+                    "cannot execute nextval in a read-only transaction",
+                )
+            self._check_privilege("USAGE", "sequence", resolved, seq.owner)
+            currvals = (
+                self.context.extra.setdefault("currvals", {})
+                if self.context is not None
+                else {}
+            )
+            if name == "currval":
+                if resolved not in currvals:
+                    raise SqlError(
+                        sql_errors.OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        f'currval of sequence "{resolved}" is not yet defined in this session',
+                    )
+                return int(currvals[resolved])
+            value = int(seq.next_value)
+            if seq.increment > 0 and value > seq.max_value:
+                if not seq.cycle:
+                    raise SqlError(
+                        sql_errors.SEQUENCE_LIMIT,
+                        f'nextval: reached maximum value of sequence "{resolved}"',
+                    )
+                value = seq.min_value
+            elif seq.increment < 0 and value < seq.min_value:
+                if not seq.cycle:
+                    raise SqlError(
+                        sql_errors.SEQUENCE_LIMIT,
+                        f'nextval: reached minimum value of sequence "{resolved}"',
+                    )
+                value = seq.max_value
+            seq.next_value = value + seq.increment
+            persist_catalog(self.gateway, self.catalog)
+            currvals[resolved] = value
+            return value
+        if name in ("encrypt", "decrypt"):
+            provider = self.context.column_keys if self.context is not None else None
+            if provider is None or not provider.enabled:
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "column encryption is not enabled",
+                )
+            key_name = str(values[0])
+            self._check_privilege("USAGE", "key", key_name)
+            if not provider.has_key(key_name):
+                raise SqlError(
+                    sql_errors.UNDEFINED_OBJECT,
+                    f'encryption key "{key_name}" does not exist',
+                )
+            try:
+                if name == "encrypt":
+                    return provider.encrypt(key_name, str(values[1]))
+                if not isinstance(values[1], (bytes, bytearray)):
+                    raise SqlError(
+                        sql_errors.DATATYPE_MISMATCH,
+                        "decrypt requires a BYTES ciphertext",
+                    )
+                return provider.decrypt(key_name, bytes(values[1]))
+            except SqlError:
+                raise
+            except (ValueError, TypeError):
+                raise SqlError(
+                    sql_errors.DATA_EXCEPTION,
+                    "ciphertext authentication failed or invalid ciphertext",
+                ) from None
+        raise SqlError(
+            sql_errors.UNDEFINED_FUNCTION,
+            f"function {name} is not supported",
+        )
 
     @staticmethod
     def _and3(left: bool | None, right: bool | None) -> bool | None:
@@ -769,8 +922,47 @@ class SqlExecutor:
         return result
 
     # -- DML helpers ---------------------------------------------------
+    def _principal(self):
+        return self.context.principal if self.context is not None else None
+
+    def _check_privilege(
+        self, privilege: str, object_type: str, name: str, owner: str | None = None,
+        *, grant_option: bool = False,
+    ) -> None:
+        if self.context is None:
+            return
+        if not self._privileges.has_privilege(
+            self.context.principal, privilege, object_type, name,
+            owner=owner, grant_option=grant_option,
+        ):
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                f'permission denied for {object_type} "{name}"',
+            )
+
+    def _resolve_relation(self, name: str) -> str | None:
+        search_path = self.context.search_path if self.context is not None else ("public",)
+        return self.catalog.resolve_relation(name, search_path)
+
+    def _authorize_table(self, name: str, privilege: str) -> str:
+        resolved = self._resolve_relation(name)
+        if resolved is None:
+            raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{name}" does not exist')
+        kind = self.catalog.relation_kind(resolved)
+        if kind != "table":
+            if kind == "view":
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    f'view "{resolved}" is read-only',
+                )
+            raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{resolved}" is not a table')
+        table = self.catalog.tables[resolved]
+        self._check_privilege(privilege, "table", resolved, table.owner)
+        return resolved
+
     def _target_table(self, name: str, alias: str | None) -> TableDef:
-        kind = self.catalog.relation_kind(name)
+        resolved = self._resolve_relation(name)
+        kind = self.catalog.relation_kind(resolved) if resolved is not None else None
         if kind is None:
             raise SqlError(
                 sql_errors.UNDEFINED_TABLE, f'relation "{name}" does not exist'
@@ -778,9 +970,9 @@ class SqlExecutor:
         if kind == "view":
             raise SqlError(
                 sql_errors.FEATURE_NOT_SUPPORTED,
-                f'view "{name}" is read-only in v1',
+                f'view "{name}" is read-only',
             )
-        return self.catalog.tables[name]
+        return self.catalog.tables[resolved]
 
     @staticmethod
     def _target_scope(table: TableDef, alias: str) -> Scope:
@@ -979,7 +1171,7 @@ class SqlExecutor:
 
     # -- INSERT --------------------------------------------------------
     def _execute_insert(self, stmt: InsertStmt, params: list[Any]) -> ExecutionResult:
-        binder = Binder(self.catalog, params)
+        binder = Binder(self.catalog, params, self.context)
         table = self._target_table(stmt.table, stmt.alias)
         alias = stmt.alias or table.name
         if stmt.columns is not None:
@@ -1101,7 +1293,7 @@ class SqlExecutor:
 
     # -- UPDATE --------------------------------------------------------
     def _execute_update(self, stmt: UpdateStmt, params: list[Any]) -> ExecutionResult:
-        binder = Binder(self.catalog, params)
+        binder = Binder(self.catalog, params, self.context)
         table = self._target_table(stmt.table, stmt.alias)
         alias = stmt.alias or table.name
         scope = self._target_scope(table, alias)
@@ -1208,7 +1400,7 @@ class SqlExecutor:
 
     # -- DELETE --------------------------------------------------------
     def _execute_delete(self, stmt: DeleteStmt, params: list[Any]) -> ExecutionResult:
-        binder = Binder(self.catalog, params)
+        binder = Binder(self.catalog, params, self.context)
         table = self._target_table(stmt.table, stmt.alias)
         alias = stmt.alias or table.name
         scope = self._target_scope(table, alias)
@@ -1766,7 +1958,7 @@ class SqlExecutor:
                 f'relation "{stmt.name}" already exists',
             )
         # Validate the definition now (also rejects parameter placeholders).
-        Binder(self.catalog, []).bind_select(stmt.select)
+        Binder(self.catalog, [], self.context).bind_select(stmt.select)
         new_catalog = self.catalog.clone()
         new_catalog.views[stmt.name] = ViewDef(
             name=stmt.name, definition_sql=stmt.definition_sql
@@ -1801,3 +1993,344 @@ class SqlExecutor:
         persist_catalog(self.gateway, new_catalog)
         self.catalog.replace(new_catalog)
         return _command_result()
+
+    # -- v2 security/schema/sequence DDL -------------------------------
+    def _current_username(self) -> str:
+        if self.context is not None and self.context.principal is not None:
+            return self.context.principal.name
+        return "wkg_admin"
+
+    def _require_superuser(self) -> None:
+        if self.context is not None and not self.context.principal.superuser:
+            raise SqlError(
+                sql_errors.INSUFFICIENT_PRIVILEGE,
+                "permission denied: administrator role required",
+            )
+
+    def _execute_create_schema(self, stmt: CreateSchemaStmt) -> ExecutionResult:
+        self._require_superuser()
+        if stmt.name in self.catalog.schemas:
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(
+                sql_errors.DUPLICATE_OBJECT,
+                f'schema "{stmt.name}" already exists',
+            )
+        owner = stmt.owner or self._current_username()
+        if owner not in self.catalog.roles:
+            raise SqlError(
+                sql_errors.UNDEFINED_OBJECT,
+                f'role "{owner}" does not exist',
+            )
+        new_catalog = self.catalog.clone()
+        new_catalog.schemas[stmt.name] = SchemaDef(stmt.name, owner)
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_schema(self, stmt: DropSchemaStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        drop_tables: list[TableDef] = []
+        drop_indexes: list[IndexDef] = []
+        for name in stmt.names:
+            schema = new_catalog.schemas.get(name)
+            if schema is None:
+                if stmt.if_exists:
+                    continue
+                raise SqlError(
+                    sql_errors.UNDEFINED_OBJECT,
+                    f'schema "{name}" does not exist',
+                )
+            if name == "public":
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    'cannot drop schema "public"',
+                )
+            if self.context is not None and not self.context.principal.superuser and self.context.principal.name != schema.owner:
+                raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for schema "{name}"')
+            prefix = name + "."
+            tables = [item for key, item in new_catalog.tables.items() if key.startswith(prefix)]
+            views = [key for key in new_catalog.views if key.startswith(prefix)]
+            seqs = [key for key in new_catalog.sequences if key.startswith(prefix)]
+            funcs = [key for key in new_catalog.functions if key.startswith(prefix)]
+            triggers = [key for key, item in new_catalog.triggers.items() if item.table_name.startswith(prefix) or key.startswith(prefix)]
+            if (tables or views or seqs or funcs or triggers) and not stmt.cascade:
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    f'cannot drop schema "{name}" because objects depend on it',
+                )
+            for table in tables:
+                for index in new_catalog.indexes_for_table(table.table_id):
+                    new_catalog.indexes.pop(index.name, None)
+                    drop_indexes.append(index)
+                new_catalog.tables.pop(table.name, None)
+                drop_tables.append(table)
+            for key in views:
+                new_catalog.views.pop(key, None)
+            for key in seqs:
+                new_catalog.sequences.pop(key, None)
+            for key in funcs:
+                new_catalog.functions.pop(key, None)
+            for key in triggers:
+                new_catalog.triggers.pop(key, None)
+            new_catalog.grants = [g for g in new_catalog.grants if not (g.object_type == "schema" and g.object_name == name)]
+            del new_catalog.schemas[name]
+        persist_catalog(self.gateway, new_catalog)
+        for index in drop_indexes:
+            self.gateway.drop_index(index.index_id)
+        for table in drop_tables:
+            self.gateway.drop_table(table.table_id)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_role(self, stmt: RoleStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        name = stmt.name
+        if stmt.kind in ("create_user", "create_role"):
+            self._require_superuser()
+            if name in new_catalog.roles:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.DUPLICATE_OBJECT, f'role "{name}" already exists')
+            if stmt.kind == "create_user":
+                if not stmt.password:
+                    raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "CREATE USER requires PASSWORD")
+                from db_service.security.passwords import hash_password
+                new_catalog.roles[name] = RoleDef(
+                    name=name, can_login=True,
+                    password_hash=hash_password(stmt.password),
+                )
+            else:
+                new_catalog.roles[name] = RoleDef(name=name, can_login=False)
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if stmt.kind == "alter_user":
+            existing = new_catalog.roles.get(name)
+            if existing is None or not existing.can_login:
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'user "{name}" does not exist')
+            caller = self._current_username()
+            if self.context is not None and not self.context.principal.superuser and caller != name:
+                raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for user "{name}"')
+            if stmt.password is not None:
+                from db_service.security.passwords import hash_password
+                existing.password_hash = hash_password(stmt.password)
+            if stmt.disabled is not None:
+                if self.context is not None and not self.context.principal.superuser:
+                    raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, "permission denied")
+                existing.disabled = bool(stmt.disabled)
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if stmt.kind in ("drop_user", "drop_role"):
+            self._require_superuser()
+            existing = new_catalog.roles.get(name)
+            if existing is None:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{name}" does not exist')
+            if name in ("wkg_admin", "public"):
+                raise SqlError(sql_errors.DEPENDENT_OBJECTS_STILL_EXIST, f'cannot drop built-in role "{name}"')
+            if stmt.kind == "drop_user" and not existing.can_login:
+                raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{name}" is not a user')
+            if stmt.kind == "drop_role" and existing.can_login:
+                raise SqlError(sql_errors.WRONG_OBJECT_TYPE, f'"{name}" is a user, not a role')
+            owners = []
+            for table in new_catalog.tables.values():
+                if table.owner == name: owners.append(table)
+            for view in new_catalog.views.values():
+                if view.owner == name: owners.append(view)
+            for seq in new_catalog.sequences.values():
+                if seq.owner == name: owners.append(seq)
+            for obj in new_catalog.functions.values():
+                if obj.owner == name: owners.append(obj)
+            for obj in new_catalog.triggers.values():
+                if obj.owner == name: owners.append(obj)
+            for obj in new_catalog.schemas.values():
+                if obj.owner == name: owners.append(obj)
+            members = [r for r in new_catalog.roles.values() if name in r.memberships]
+            grants = [g for g in new_catalog.grants if g.grantee == name or g.grantor == name]
+            if (owners or members or grants) and not stmt.cascade:
+                raise SqlError(
+                    sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                    f'cannot drop role "{name}" because objects or privileges depend on it',
+                )
+            replacement = self._current_username() if self._current_username() != name else "wkg_admin"
+            for obj in owners:
+                obj.owner = replacement
+            for role in new_catalog.roles.values():
+                role.memberships = [item for item in role.memberships if item != name]
+            new_catalog.grants = [g for g in new_catalog.grants if g.grantee != name]
+            del new_catalog.roles[name]
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"unsupported role operation {stmt.kind}")
+
+    def _execute_grant(self, stmt: GrantStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        action = stmt.action
+        for grantee in stmt.grantees:
+            if grantee not in new_catalog.roles:
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{grantee}" does not exist')
+        if stmt.object_type is None:
+            self._require_superuser()
+            for role_name in stmt.privileges:
+                if role_name not in new_catalog.roles:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{role_name}" does not exist')
+                for grantee in stmt.grantees:
+                    role = new_catalog.roles[grantee]
+                    if action == "grant":
+                        if role_name not in role.memberships:
+                            role.memberships.append(role_name)
+                    else:
+                        role.memberships = [item for item in role.memberships if item != role_name]
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        object_type = "table" if stmt.object_type == "view" else stmt.object_type
+        resolved_objects: list[tuple[str, str, str | None]] = []
+        for obj in stmt.objects:
+            owner: str | None = None
+            resolved = obj
+            if object_type == "table":
+                resolved = self.catalog.resolve_relation(obj, self.context.search_path if self.context else ("public",))
+                if resolved is None:
+                    raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{obj}" does not exist')
+                kind = self.catalog.relation_kind(resolved)
+                if kind == "table":
+                    owner = self.catalog.tables[resolved].owner
+                elif kind == "view":
+                    owner = self.catalog.views[resolved].owner
+                else:
+                    raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{obj}" does not exist')
+            elif object_type == "sequence":
+                resolved = self.catalog.resolve_sequence(obj, self.context.search_path if self.context else ("public",))
+                if resolved is None:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'sequence "{obj}" does not exist')
+                owner = self.catalog.sequences[resolved].owner
+            elif object_type == "schema":
+                if obj not in self.catalog.schemas:
+                    raise SqlError(sql_errors.UNDEFINED_OBJECT, f'schema "{obj}" does not exist')
+                owner = self.catalog.schemas[obj].owner
+            elif object_type == "key":
+                provider = self.context.column_keys if self.context is not None else None
+                # A key grant may be configured before the key is loaded; no owner.
+                owner = None
+            else:
+                raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"GRANT on {object_type} is not supported")
+            resolved_objects.append((resolved, object_type, owner))
+        caller = self._current_username()
+        changed = False
+        for resolved, obj_type, owner in resolved_objects:
+            for privilege in stmt.privileges:
+                for grantee in stmt.grantees:
+                    if action == "grant":
+                        if self.context is not None and not self._privileges.has_privilege(
+                            self.context.principal, privilege, obj_type, resolved,
+                            owner=owner, grant_option=True,
+                        ):
+                            raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, "permission denied: cannot grant privilege")
+                        found = None
+                        for grant in new_catalog.grants:
+                            if (grant.grantee == grantee and grant.privilege == privilege
+                                and grant.object_type == obj_type and grant.object_name == resolved):
+                                found = grant; break
+                        if found is None:
+                            new_catalog.grants.append(GrantDef(
+                                grantee=grantee, privilege=privilege,
+                                object_type=obj_type, object_name=resolved,
+                                grant_option=stmt.grant_option, grantor=caller,
+                            ))
+                        elif stmt.grant_option:
+                            found.grant_option = True
+                        changed = True
+                    else:
+                        if self.context is not None and not (
+                            self.context.principal.superuser or (owner is not None and owner in self.context.principal.roles)
+                        ):
+                            raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, "permission denied: cannot revoke privilege")
+                        before = len(new_catalog.grants)
+                        if stmt.revoke_grant_option:
+                            for grant in new_catalog.grants:
+                                if (grant.grantee == grantee and grant.privilege == privilege
+                                    and grant.object_type == obj_type and grant.object_name == resolved):
+                                    grant.grant_option = False
+                        else:
+                            new_catalog.grants = [
+                                g for g in new_catalog.grants
+                                if not (g.grantee == grantee and g.privilege == privilege
+                                        and g.object_type == obj_type and g.object_name == resolved)
+                            ]
+                        if len(new_catalog.grants) != before or stmt.revoke_grant_option:
+                            changed = True
+        if changed:
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_create_sequence(self, stmt: CreateSequenceStmt) -> ExecutionResult:
+        name = self.catalog.qualify_new(
+            stmt.name, self.context.search_path if self.context else ("public",)
+        )
+        schema = self.catalog.schema_of(name)
+        if schema not in self.catalog.schemas:
+            raise SqlError(sql_errors.UNDEFINED_OBJECT, f'schema "{schema}" does not exist')
+        if name in self.catalog.sequences:
+            if stmt.if_not_exists:
+                return _command_result()
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'sequence "{name}" already exists')
+        opt = stmt.options
+        if opt.increment == 0:
+            raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "INCREMENT must not be zero")
+        min_value = opt.min_value if opt.min_value is not None else (1 if opt.increment > 0 else -(2**63))
+        max_value = opt.max_value if opt.max_value is not None else ((2**63 - 1) if opt.increment > 0 else -1)
+        start = opt.start
+        if min_value >= max_value or start < min_value or start > max_value:
+            raise SqlError(sql_errors.INVALID_PARAMETER_VALUE, "invalid sequence bounds")
+        new_catalog = self.catalog.clone()
+        new_catalog.sequences[name] = SequenceDef(
+            name=name, start_value=start, increment=opt.increment,
+            min_value=min_value, max_value=max_value, cycle=opt.cycle,
+            next_value=start, owner=self._current_username(),
+        )
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_drop_sequence(self, stmt: DropSequenceStmt) -> ExecutionResult:
+        new_catalog = self.catalog.clone()
+        dropped = False
+        for raw_name in stmt.names:
+            name = self.catalog.resolve_sequence(
+                raw_name, self.context.search_path if self.context else ("public",)
+            )
+            if name is None:
+                if stmt.if_exists:
+                    continue
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'sequence "{raw_name}" does not exist')
+            seq = new_catalog.sequences[name]
+            if self.context is not None and not self.context.principal.superuser and self.context.principal.name != seq.owner:
+                raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for sequence "{name}"')
+            del new_catalog.sequences[name]
+            new_catalog.grants = [g for g in new_catalog.grants if not (g.object_type == "sequence" and g.object_name == name)]
+            dropped = True
+        if dropped:
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+        return _command_result()
+
+    def _execute_alter_table(self, stmt: AlterTableStmt) -> ExecutionResult:
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "ALTER TABLE is not implemented yet")
+
+    def _execute_create_function(self, stmt: CreateFunctionStmt) -> ExecutionResult:
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "CREATE FUNCTION is not implemented yet")
+
+    def _execute_drop_function(self, stmt: DropFunctionStmt) -> ExecutionResult:
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "DROP FUNCTION is not implemented yet")
+
+    def _execute_create_trigger(self, stmt: CreateTriggerStmt) -> ExecutionResult:
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "CREATE TRIGGER is not implemented yet")
+
+    def _execute_drop_trigger(self, stmt: DropTriggerStmt) -> ExecutionResult:
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "DROP TRIGGER is not implemented yet")
