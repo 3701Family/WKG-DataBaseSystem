@@ -8,6 +8,7 @@ catalog only after physical DDL has succeeded inside the current transaction.
 from __future__ import annotations
 
 import re
+import copy
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -2481,7 +2482,220 @@ class SqlExecutor:
         return _command_result()
 
     def _execute_alter_table(self, stmt: AlterTableStmt) -> ExecutionResult:
-        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "ALTER TABLE is not implemented yet")
+        resolved = self._resolve_relation(stmt.table)
+        if resolved is None or resolved not in self.catalog.tables:
+            raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{stmt.table}" does not exist')
+        old_table = self.catalog.tables[resolved]
+        if self.context is not None and not self.context.principal.superuser and old_table.owner not in self.context.principal.roles:
+            raise SqlError(sql_errors.INSUFFICIENT_PRIVILEGE, f'permission denied for table "{resolved}"')
+        action = stmt.action
+        new_catalog = self.catalog.clone()
+        draft = new_catalog.tables[resolved]
+        binder = Binder(new_catalog, [], self.context)
+        if action == "rename_table":
+            new_name = stmt.new_name or ""
+            if "." not in new_name:
+                schema = self.catalog.schema_of(resolved)
+                new_name = new_name if schema == "public" else schema + "." + new_name
+            if self._relation_name_taken(new_catalog, new_name) or new_name in new_catalog.indexes:
+                raise SqlError(sql_errors.DUPLICATE_TABLE, f'relation "{new_name}" already exists')
+            del new_catalog.tables[resolved]
+            draft.name = new_name
+            new_catalog.tables[new_name] = draft
+            for table in new_catalog.tables.values():
+                for fk in table.foreign_keys:
+                    if fk.ref_table == resolved:
+                        fk.ref_table = new_name
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "owner":
+            if stmt.new_name not in new_catalog.roles:
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'role "{stmt.new_name}" does not exist')
+            draft.owner = stmt.new_name
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "rename_column":
+            old_name, new_name = stmt.column, stmt.new_name
+            column = draft.column(old_name or "")
+            if column is None:
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{old_name}" does not exist')
+            if draft.column(new_name or "") is not None:
+                raise SqlError(sql_errors.DUPLICATE_COLUMN, f'column "{new_name}" already exists')
+            column.name = new_name
+            draft.primary_key = [new_name if c == old_name else c for c in draft.primary_key]
+            for item in draft.uniques:
+                item.columns = [new_name if c == old_name else c for c in item.columns]
+            for fk in draft.foreign_keys:
+                fk.columns = [new_name if c == old_name else c for c in fk.columns]
+            for table in new_catalog.tables.values():
+                for fk in table.foreign_keys:
+                    if fk.ref_table == resolved:
+                        fk.ref_columns = [new_name if c == old_name else c for c in fk.ref_columns]
+            for idx in new_catalog.indexes_for_table(draft.table_id):
+                idx.columns = [new_name if c == old_name else c for c in idx.columns]
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action in ("set_default", "drop_default", "set_not_null", "drop_not_null"):
+            column = draft.column(stmt.column or "")
+            if column is None:
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{stmt.column}" does not exist')
+            if action == "set_default":
+                if stmt.default_sql is None:
+                    raise SqlError(sql_errors.SYNTAX_ERROR, "default expression is missing")
+                old = column.default_sql
+                column.default_sql = stmt.default_sql
+                try:
+                    self._validate_default_definition(column, binder)
+                except SqlError:
+                    column.default_sql = old
+                    raise
+            elif action == "drop_default":
+                column.default_sql = None
+            elif action == "set_not_null":
+                idx = draft.column_index(column.name)
+                rows = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                if any(row[idx] is None for _rid, row in rows):
+                    raise SqlError(sql_errors.NOT_NULL_VIOLATION,
+                                   f'column "{column.name}" contains null values')
+                column.nullable = False
+            else:
+                if column.name in draft.primary_key:
+                    raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED,
+                                   "cannot drop NOT NULL from a primary-key column")
+                column.nullable = True
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        if action == "add_column":
+            spec = stmt.constraint
+            if not hasattr(spec, "type_spec"):
+                raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "unsupported ADD COLUMN form")
+            if draft.column(spec.name) is not None:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.DUPLICATE_COLUMN, f'column "{spec.name}" already exists')
+            if spec.primary_key or spec.constraints or spec.identity is not None:
+                raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED,
+                               "ADD COLUMN supports only NOT NULL and DEFAULT")
+            sql_type = resolve_type_spec(spec.type_spec)
+            column = ColumnDef(
+                name=spec.name, type_code=sql_type.code, type_name=sql_type.type_name,
+                nullable=not spec.not_null, length=sql_type.length,
+                precision=sql_type.precision, scale=sql_type.scale,
+                int_bits=sql_type.int_bits, default_sql=spec.default_sql,
+            )
+            plan = None
+            if column.default_sql is not None:
+                plan = self._validate_default_definition(column, binder)
+            if not column.nullable and plan is None:
+                existing = self.gateway.table_scan(
+                    old_table.table_id, old_table.column_types, after_rid=None, limit=None
+                )
+                if existing:
+                    raise SqlError(sql_errors.NOT_NULL_VIOLATION,
+                                   f'column "{column.name}" contains null values')
+            draft.columns.append(column)
+            new_table = copy.deepcopy(draft)
+            def add_transform(row):
+                return tuple(row) + ((self._eval(plan, EvalEnv((), None)) if plan is not None else None),)
+            self._rebuild_table(new_catalog, resolved, new_table, old_table, add_transform)
+            return _command_result()
+        if action == "drop_column":
+            name = stmt.column or ""
+            column = draft.column(name)
+            if column is None:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.UNDEFINED_COLUMN, f'column "{name}" does not exist')
+            refs = (
+                name in draft.primary_key
+                or any(name in u.columns for u in draft.uniques)
+                or any(name in f.columns for f in draft.foreign_keys)
+                or any(name in i.columns for i in new_catalog.indexes_for_table(draft.table_id))
+                or any(f.ref_table == resolved and name in f.ref_columns
+                       for t in new_catalog.tables.values() for f in t.foreign_keys)
+            )
+            if refs and not stmt.cascade:
+                raise SqlError(sql_errors.DEPENDENT_OBJECTS_STILL_EXIST,
+                               f'cannot drop column "{name}" because objects depend on it')
+            if refs:
+                draft.primary_key = [c for c in draft.primary_key if c != name]
+                draft.uniques = [u for u in draft.uniques if name not in u.columns]
+                draft.foreign_keys = [f for f in draft.foreign_keys if name not in f.columns]
+                for idx_name in [i.name for i in new_catalog.indexes_for_table(draft.table_id)
+                                 if name in i.columns]:
+                    del new_catalog.indexes[idx_name]
+                for table in new_catalog.tables.values():
+                    for fk in list(table.foreign_keys):
+                        if fk.ref_table == resolved and name in fk.ref_columns:
+                            table.foreign_keys.remove(fk)
+            idx = draft.column_index(name)
+            draft.columns = [c for c in draft.columns if c.name != name]
+            new_table = copy.deepcopy(draft)
+            def drop_transform(row):
+                return tuple(v for i, v in enumerate(row) if i != idx)
+            self._rebuild_table(new_catalog, resolved, new_table, old_table, drop_transform)
+            return _command_result()
+        if action == "drop_constraint":
+            name = stmt.constraint_name or ""
+            found = False
+            before = len(draft.uniques)
+            draft.uniques = [u for u in draft.uniques if u.name != name]
+            found = len(draft.uniques) != before
+            before = len(draft.foreign_keys)
+            draft.foreign_keys = [f for f in draft.foreign_keys if f.name != name]
+            found = found or len(draft.foreign_keys) != before
+            for idx in list(new_catalog.indexes_for_table(draft.table_id)):
+                if idx.constraint in ("primary_key", "unique") and idx.constraint_name == name:
+                    if idx.constraint == "primary_key":
+                        draft.primary_key = []
+                    del new_catalog.indexes[idx.name]
+                    found = True
+            if not found:
+                if stmt.if_exists:
+                    return _command_result()
+                raise SqlError(sql_errors.UNDEFINED_OBJECT, f'constraint "{name}" does not exist')
+            persist_catalog(self.gateway, new_catalog)
+            self.catalog.replace(new_catalog)
+            return _command_result()
+        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, f"ALTER TABLE {action} is not supported")
+
+    def _rebuild_table(self, new_catalog, resolved, new_table, old_table, transform):
+        old_indexes = self.catalog.indexes_for_table(old_table.table_id)
+        new_table.table_id = new_catalog.allocate_table_id()
+        new_indexes = []
+        for index in list(new_catalog.indexes_for_table(old_table.table_id)):
+            del new_catalog.indexes[index.name]
+            rebuilt = copy.deepcopy(index)
+            rebuilt.index_id = new_catalog.allocate_index_id()
+            rebuilt.table_id = new_table.table_id
+            new_catalog.indexes[rebuilt.name] = rebuilt
+            new_indexes.append(rebuilt)
+        new_catalog.tables[resolved] = new_table
+        persist_catalog(self.gateway, new_catalog)
+        self.gateway.create_table(new_table.table_id, new_table.column_types)
+        for index in new_indexes:
+            self.gateway.create_index(
+                index.index_id, new_table.key_types(index.columns), index.unique
+            )
+        rows = self.gateway.table_scan(
+            old_table.table_id, old_table.column_types, after_rid=None, limit=None
+        )
+        for _rid, row in rows:
+            new_row = normalize_and_check_row(new_table, transform(row))
+            new_rid = self.gateway.table_insert(
+                new_table.table_id, new_table.column_types, new_row
+            )
+            self.index_maintainer.insert_row(new_table, new_indexes, new_rid, new_row)
+        for index in old_indexes:
+            self.gateway.drop_index(index.index_id)
+        self.gateway.drop_table(old_table.table_id)
+        self.catalog.replace(new_catalog)
 
     def _execute_create_function(self, stmt: CreateFunctionStmt) -> ExecutionResult:
         raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "CREATE FUNCTION is not implemented yet")

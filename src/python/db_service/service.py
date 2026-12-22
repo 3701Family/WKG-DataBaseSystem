@@ -125,7 +125,7 @@ class DatabaseService:
         provider = self.column_keys
         engine_caps = set(EngineGateway.hotpath_capabilities())
         return {
-            "alter_table": False,
+            "alter_table": True,
             "sequences": True,
             "triggers": False,
             "functions": False,

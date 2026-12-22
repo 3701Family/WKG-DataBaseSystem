@@ -1452,7 +1452,13 @@ class Parser:
                     self.expect_kw("type")
                     return AlterTableStmt(table, "alter_type", column=column, type_spec=self.parse_type_spec())
                 if self.match_kw("default"):
-                    return AlterTableStmt(table, "set_default", column=column, default_expr=self.parse_expr())
+                    start = self.pos
+                    expr = self.parse_expr()
+                    return AlterTableStmt(
+                        table, "set_default", column=column,
+                        default_expr=expr,
+                        default_sql=tokens_to_sql(self.tokens[start:self.pos]),
+                    )
                 if self.match_kw("not"):
                     self.expect_kw("null")
                     return AlterTableStmt(table, "set_not_null", column=column)
