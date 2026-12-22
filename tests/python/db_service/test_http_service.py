@@ -248,8 +248,8 @@ def test_limits_override_and_too_large_request(db_dir):
             "default_max_rows": 2,
         }
         sid = client.create_session()
-        status, _, body = client.execute(sid, "SELECT 1 UNION SELECT 2")  # unsupported SQL
-        assert status == 400 and body["error"]["code"] == "SQL_ERROR"
+        status, _, body = client.execute(sid, "SELECT 1 UNION SELECT 2")
+        assert status == 200 and sorted(body["rows"]) == [[1], [2]]
         status, _, body = client.execute(sid, "SELECT 1", max_rows=6)
         assert status == 400 and body["error"]["code"] == "INVALID_REQUEST"
         big = {"sql": "SELECT '" + "x" * 300 + "'"}

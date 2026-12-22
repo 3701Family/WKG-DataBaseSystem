@@ -32,6 +32,7 @@ from db_service.catalog.models import (
     SchemaDef,
     SequenceDef,
     TableDef,
+    TriggerDef,
     UniqueDef,
     ViewDef,
 )
@@ -78,7 +79,7 @@ from db_service.sql.coercion import (
     format_timestamp_naive,
     format_timestamp_utc,
 )
-from db_service.sql.lexer import tokenize
+from db_service.sql.lexer import tokenize, split_statements
 from db_service.sql.parser import parse_expression
 from db_service.sql.planner import IndexScanPlan, Planner
 from db_service.sql.nodes import (
@@ -1389,11 +1390,17 @@ class SqlExecutor:
                 full.append(value)
             row_tuple = normalize_and_check_row(table, tuple(full))
             self._run_checks(table, checks, row_tuple)
+            row_tuple = self._fire_row_triggers(table, "BEFORE", "INSERT", None, row_tuple)
+            if row_tuple is None:
+                continue
+            row_tuple = normalize_and_check_row(table, row_tuple)
+            self._run_checks(table, checks, row_tuple)
             rid = self.gateway.table_insert(
                 table.table_id, table.column_types, row_tuple
             )
             self.index_maintainer.insert_row(table, indexes, rid, row_tuple)
             inserted.append((rid, row_tuple))
+            self._fire_row_triggers(table, "AFTER", "INSERT", None, row_tuple)
 
         if inserted:
             self._validate_outgoing_fks(table, [row for _, row in inserted])
@@ -1493,12 +1500,20 @@ class SqlExecutor:
                 new_values[column_index] = value
             new_row = normalize_and_check_row(table, tuple(new_values))
             self._run_checks(table, checks, new_row)
+            triggered = self._fire_row_triggers(
+                table, "BEFORE", "UPDATE", old_row, new_row
+            )
+            if triggered is None:
+                continue
+            new_row = normalize_and_check_row(table, triggered)
+            self._run_checks(table, checks, new_row)
             if not self.gateway.table_update(
                 table.table_id, table.column_types, rid, new_row
             ):
                 raise RuntimeError(f"row {rid} disappeared during UPDATE")
             self.index_maintainer.update_row(table, indexes, rid, old_row, new_row)
             mutated.append((rid, old_row, new_row))
+            self._fire_row_triggers(table, "AFTER", "UPDATE", old_row, new_row)
 
         if mutated:
             new_rows = [item[2] for item in mutated]
@@ -1558,12 +1573,16 @@ class SqlExecutor:
         ):
             if where is not None and self._eval(where, EvalEnv(old_row)) is not True:
                 continue
+            triggered = self._fire_row_triggers(table, "BEFORE", "DELETE", old_row, None)
+            if triggered is None:
+                continue
             self.index_maintainer.delete_row(table, indexes, rid, old_row)
             if not self.gateway.table_delete(
                 table.table_id, table.column_types, rid
             ):
                 raise RuntimeError(f"row {rid} disappeared during DELETE")
             deleted.append(old_row)
+            self._fire_row_triggers(table, "AFTER", "DELETE", old_row, None)
 
         if deleted:
             for child, fk in referencing_foreign_keys(self.catalog, table.name):
@@ -2755,10 +2774,23 @@ class SqlExecutor:
         self.catalog.replace(new_catalog)
 
     def _execute_create_function(self, stmt: CreateFunctionStmt) -> ExecutionResult:
-        if stmt.language.lower() != "sql":
+        language = stmt.language.lower()
+        is_trigger_function = getattr(stmt.return_type, "name", "").lower() == "trigger"
+        if is_trigger_function:
+            if language not in ("plpgsql",):
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "trigger functions require LANGUAGE plpgsql",
+                )
+            if stmt.args:
+                raise SqlError(
+                    sql_errors.SYNTAX_ERROR,
+                    "trigger functions take no arguments",
+                )
+        elif language != "sql":
             raise SqlError(
                 sql_errors.FEATURE_NOT_SUPPORTED,
-                "only LANGUAGE sql scalar functions are supported",
+                "only LANGUAGE sql scalar functions and plpgsql trigger functions are supported",
             )
         if stmt.name in self.catalog.functions:
             raise SqlError(sql_errors.DUPLICATE_OBJECT, f'function "{stmt.name}" already exists')
@@ -2772,18 +2804,16 @@ class SqlExecutor:
             seen_args.add(arg_name)
             arg_type = resolve_type_spec(arg_type_spec)
             arg_defs.append((arg_name, arg_type.type_name, default_sql))
-        return_type = resolve_type_spec(stmt.return_type)
-        if return_type.code == "TEXT" and return_type.type_name.lower() == "trigger":
-            raise SqlError(
-                sql_errors.FEATURE_NOT_SUPPORTED,
-                "trigger functions are not supported yet",
-            )
+        return_type_name = (
+            "trigger" if is_trigger_function
+            else resolve_type_spec(stmt.return_type).type_name
+        )
         new_catalog = self.catalog.clone()
         new_catalog.functions[stmt.name] = FunctionDef(
             name=stmt.name,
             args=arg_defs,
-            return_type=return_type.type_name,
-            language="sql",
+            return_type=return_type_name,
+            language="plpgsql" if is_trigger_function else "sql",
             body=stmt.body,
             volatility=stmt.volatility,
             security=stmt.security,
@@ -2810,7 +2840,173 @@ class SqlExecutor:
         return _command_result()
 
     def _execute_create_trigger(self, stmt: CreateTriggerStmt) -> ExecutionResult:
-        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "CREATE TRIGGER is not implemented yet")
+        resolved = self._resolve_relation(stmt.table)
+        if resolved is None or resolved not in self.catalog.tables:
+            raise SqlError(sql_errors.UNDEFINED_TABLE, f'relation "{stmt.table}" does not exist')
+        table = self.catalog.tables[resolved]
+        if stmt.name in self.catalog.triggers:
+            raise SqlError(sql_errors.DUPLICATE_OBJECT, f'trigger "{stmt.name}" already exists')
+        if stmt.orientation.upper() != "ROW":
+            raise SqlError(
+                sql_errors.FEATURE_NOT_SUPPORTED,
+                "only row-level triggers are supported",
+            )
+        function = self.catalog.functions.get(stmt.function_name)
+        if function is None or function.return_type.lower() != "trigger":
+            raise SqlError(
+                sql_errors.UNDEFINED_FUNCTION,
+                f'function "{stmt.function_name}" is not a trigger function',
+            )
+        new_catalog = self.catalog.clone()
+        new_catalog.triggers[stmt.name] = TriggerDef(
+            name=stmt.name,
+            table_name=resolved,
+            timing=stmt.timing.upper(),
+            events=[event.upper() for event in stmt.events],
+            orientation="ROW",
+            function_name=stmt.function_name,
+            owner=self._current_username(),
+        )
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
 
     def _execute_drop_trigger(self, stmt: DropTriggerStmt) -> ExecutionResult:
-        raise SqlError(sql_errors.FEATURE_NOT_SUPPORTED, "DROP TRIGGER is not implemented yet")
+        trigger = self.catalog.triggers.get(stmt.name)
+        if trigger is None:
+            if stmt.if_exists:
+                return _command_result()
+            raise SqlError(sql_errors.UNDEFINED_OBJECT, f'trigger "{stmt.name}" does not exist')
+        new_catalog = self.catalog.clone()
+        del new_catalog.triggers[stmt.name]
+        persist_catalog(self.gateway, new_catalog)
+        self.catalog.replace(new_catalog)
+        return _command_result()
+
+    # -- row-level triggers --------------------------------------------
+    def _fire_row_triggers(self, table, timing, event, old_row, new_row):
+        triggers = [
+            trig for trig in sorted(self.catalog.triggers.values(), key=lambda item: item.name)
+            if trig.table_name == table.name
+            and trig.timing.upper() == timing
+            and event in trig.events
+            and trig.orientation.upper() == "ROW"
+        ]
+        if not triggers:
+            if timing == "BEFORE" and new_row is None:
+                return old_row
+            return new_row
+        if timing == "BEFORE":
+            current = new_row
+            for trig in triggers:
+                result = self._run_trigger_function(trig, table, old_row, current)
+                if result is None:
+                    return None
+                current = result
+            return current
+        for trig in triggers:
+            self._run_trigger_function(trig, table, old_row, new_row)
+        return new_row
+
+    def _run_trigger_function(self, trig, table, old_row, new_row):
+        function = self.catalog.functions.get(trig.function_name)
+        if function is None or function.return_type.lower() != "trigger":
+            raise SqlError(
+                sql_errors.UNDEFINED_FUNCTION,
+                f'function "{trig.function_name}" is not a trigger function',
+            )
+        depth = self.context.trigger_depth if self.context is not None else 0
+        if depth >= 16:
+            raise SqlError(sql_errors.PROGRAM_LIMIT_EXCEEDED, "trigger recursion limit exceeded")
+        columns = table.columns
+        old_tuple = old_row if old_row is not None else tuple([None] * len(columns))
+        new_tuple = new_row if new_row is not None else tuple([None] * len(columns))
+        scope_columns = [
+            ScopeColumn("old", col.name, sql_type_from_column(col), idx)
+            for idx, col in enumerate(columns)
+        ] + [
+            ScopeColumn("new", col.name, sql_type_from_column(col), len(columns) + idx)
+            for idx, col in enumerate(columns)
+        ]
+        trigger_scope = Scope(scope_columns)
+        values = list(old_tuple) + list(new_tuple)
+        new_values = list(new_tuple)
+        body = function.body.strip()
+        body = re.sub(r"(?is)^\s*begin\b", "", body, count=1).strip()
+        body = re.sub(r"(?is)\bend\s*;?\s*$", "", body, count=1).strip()
+        statements = split_statements(body)
+        if self.context is not None:
+            self.context.trigger_depth = depth + 1
+        try:
+            for tokens in statements:
+                if not tokens:
+                    continue
+                first = tokens[0].value.lower() if tokens[0].kind == "WORD" else ""
+                if first in ("begin", "end", "declare"):
+                    continue
+                if first == "return":
+                    target = tokens[1].value.lower() if len(tokens) > 1 and tokens[1].kind == "WORD" else "new"
+                    if target == "null":
+                        return None
+                    if target == "old":
+                        return tuple(old_tuple) if old_row is not None else None
+                    values = list(old_tuple) + new_values
+                    return tuple(new_values)
+                if first == "raise":
+                    message = next(
+                        (str(token.value) for token in tokens if token.kind == "STRING"),
+                        "trigger raised an exception",
+                    )
+                    raise SqlError("P0001", message)
+                if (
+                    first in ("new", "old")
+                    and len(tokens) >= 5
+                    and tokens[1].value == "."
+                    and tokens[2].kind == "WORD"
+                ):
+                    column_name = tokens[2].value
+                    if first == "old":
+                        raise SqlError(
+                            sql_errors.FEATURE_NOT_SUPPORTED,
+                            "assignments to OLD are not supported",
+                        )
+                    try:
+                        column_index = table.column_index(column_name)
+                    except KeyError:
+                        raise SqlError(
+                            sql_errors.UNDEFINED_COLUMN,
+                            f'column "{column_name}" does not exist',
+                        ) from None
+                    expr_start = 4
+                    if tokens[3].value == ":" and len(tokens) > 4 and tokens[4].value == "=":
+                        expr_start = 5
+                    elif tokens[3].value != "=":
+                        raise SqlError(
+                            sql_errors.SYNTAX_ERROR,
+                            "expected = or := in trigger assignment",
+                        )
+                    expr_ast = parse_expression(tokens[expr_start:])
+                    binder = Binder(self.catalog, [], self.context)
+                    bound = binder._bind_expr(
+                        expr_ast,
+                        trigger_scope,
+                        expected=sql_type_from_column(table.columns[column_index]),
+                        allow_aggregate=False,
+                        select_ctx=None,
+                        view_stack=(),
+                        allow_columns=True,
+                    )
+                    new_values[column_index] = self._eval(
+                        bound, EvalEnv(tuple(list(old_tuple) + new_values))
+                    )
+                    continue
+                raise SqlError(
+                    sql_errors.FEATURE_NOT_SUPPORTED,
+                    "unsupported statement in trigger function",
+                )
+        finally:
+            if self.context is not None:
+                self.context.trigger_depth = depth
+        if new_row is None:
+            return tuple(old_tuple) if old_row is not None else None
+        return tuple(new_values)
