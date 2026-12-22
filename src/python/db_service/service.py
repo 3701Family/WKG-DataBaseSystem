@@ -139,7 +139,7 @@ class DatabaseService:
                     "storage_encryption": bool(
                         self.gateway is not None and self.gateway.is_encrypted
                     ),
-            "backup": False,
+            "backup": True,
         }
 
     # -- fatal handling ------------------------------------------------

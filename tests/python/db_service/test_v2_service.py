@@ -285,3 +285,29 @@ def test_v2_sql_scalar_function(v2):
     assert client.execute(admin, "DROP FUNCTION add1")[0] == 200
     status, error = client.execute(admin, "SELECT add1(4)")
     assert status == 400 and error["error"]["sqlstate"] == "42883"
+
+
+def test_v2_cold_backup_and_restore(db_dir):
+    from db_service.ops.backup import cold_backup, restore_backup
+    from db_service.storage.engine_gateway import EngineGateway
+
+    source = os.path.join(db_dir, "source")
+    backup = os.path.join(db_dir, "backup")
+    restored = os.path.join(db_dir, "restored")
+    gateway = EngineGateway.open(source)
+    try:
+        gateway.begin()
+        gateway.create_table(2, ["INT", "TEXT"])
+        gateway.table_insert(2, ["INT", "TEXT"], (7, "cold"))
+        gateway.commit()
+    finally:
+        gateway.close()
+    cold_backup(source, backup)
+    restore_backup(backup, restored)
+    gateway = EngineGateway.open(restored)
+    try:
+        assert gateway.recovery_status in ("clean", "recovered")
+        rows = gateway.table_scan(2, ["INT", "TEXT"], after_rid=None, limit=None)
+        assert [row for _rid, row in rows] == [(7, "cold")]
+    finally:
+        gateway.close()
