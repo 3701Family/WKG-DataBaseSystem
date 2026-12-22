@@ -366,6 +366,24 @@ def test_v2_before_insert_trigger(v2):
     assert client.execute(admin, "SELECT v FROM trg_t ORDER BY id")[1]["rows"] == [["changed"], ["orig2"]]
 
 
+def test_v2_trigger_if_elsif_else(v2):
+    _, client = v2
+    admin = client.login("admin", "admin-pw")[1]["session_id"]
+    assert client.execute(admin, "CREATE TABLE trg_if (id INT, v TEXT)")[0] == 200
+    status, error = client.execute(
+        admin,
+        "CREATE FUNCTION trg_if_fn() RETURNS trigger LANGUAGE plpgsql AS "
+        "'BEGIN IF NEW.v IS NULL THEN NEW.v = ''fallback''; ELSE NEW.v = upper(NEW.v); END IF; RETURN NEW; END'",
+    )
+    assert status == 200, error
+    assert client.execute(
+        admin,
+        "CREATE TRIGGER trg_if_tr BEFORE INSERT ON trg_if FOR EACH ROW EXECUTE FUNCTION trg_if_fn()",
+    )[0] == 200
+    assert client.execute(admin, "INSERT INTO trg_if VALUES (1, NULL), (2, 'abc')")[0] == 200
+    assert client.execute(admin, "SELECT v FROM trg_if ORDER BY id")[1]["rows"] == [["fallback"], ["ABC"]]
+
+
 def test_v2_foreign_key_cascade_actions(v2):
     _, client = v2
     admin = client.login("admin", "admin-pw")[1]["session_id"]
