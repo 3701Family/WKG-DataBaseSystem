@@ -47,10 +47,10 @@ Python 主体位于 `src/python/db_service`。启动前需要让 Python 能导�
 
 ```powershell
 $env:PYTHONPATH = "$PWD\src\python;$(Resolve-Path ..\.build-hotpath\Release)"
-python -m db_service --host 127.0.0.1 --port 8000 --data-dir D:\db-data\wkg
+python -m db_service --host 127.0.0.1 --port 12224 --data-dir D:\db-data\wkg
 ```
 
-默认端口为 `8000`，接口根路径为 `/api/v1`，资源上限可通过
+默认端口为 `12224`，接口根路径为 `/api/v1`，资源上限可通过
 `--max-request-bytes`、`--max-rows`、`--default-max-rows` 配置，实际生效值以
 `GET /api/v1/health` 返回的 `limits` 为准。数据目录应放在仓库外的持久位置。
 
@@ -60,8 +60,8 @@ python -m db_service --host 127.0.0.1 --port 8000 --data-dir D:\db-data\wkg
 
 ```powershell
 $env:PYTHONPATH = "$PWD\src\python"
-python -m db_cli --host 127.0.0.1 --port 8000
-python -m db_cli --host 127.0.0.1 --port 8000 -c "SELECT 1;"
+python -m db_cli --host 127.0.0.1 --port 12224
+python -m db_cli --host 127.0.0.1 --port 12224 -c "SELECT 1;"
 ```
 
 交互模式支持多行 SQL（按顶层 `;` 结束）、`\?`、`\conninfo`、`\q`，提示符会随
@@ -75,14 +75,14 @@ python -m db_cli --host 127.0.0.1 --port 8000 -c "SELECT 1;"
 
 ```text
 build/
-  wkgdb-server.exe     # 双击启动 HTTP 服务，默认监听 127.0.0.1:8000
+  wkgdb-server.exe     # 双击启动 HTTP 服务，默认监听 127.0.0.1:12224
   wkgdb-cli.exe        # 双击打开独立交互客户端，连接上面的服务
   _internal/           # Python 运行时、库与 db_hotpath 扩展
 ```
 
 打包后的 server 在未指定 `--data-dir` 时默认使用
 `%LOCALAPPDATA%\WKG-DataBaseSystem\data`，不会把可变数据写进程序目录或临时解包
-目录；CLI 默认连接 `127.0.0.1:8000`，也可用 `--host`、`--port` 指定地址。
+目录；CLI 默认连接 `127.0.0.1:12224`，也可用 `--host`、`--port` 指定地址。
 
 ## C++ 热路径扩展（db_hotpath）
 
