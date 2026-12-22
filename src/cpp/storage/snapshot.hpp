@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "storage/crypto.hpp"
+
 namespace db_hotpath {
 
 class Engine;
@@ -42,5 +44,14 @@ void deserialize_state(const std::vector<std::uint8_t>& bytes, Engine& engine);
 // Loads a legacy API v1 plaintext snapshot, used as the base when no WAL data
 // frame exists yet.
 void load_snapshot(Engine& engine);
+
+// Encrypted-directory marker helpers.  The marker contains only an
+// authenticated verifier block, never the key or plaintext database data.
+[[nodiscard]] bool encryption_marker_exists(
+    const std::filesystem::path& directory);
+void create_encryption_marker(const std::filesystem::path& directory,
+                              const SecretKey& key);
+[[nodiscard]] bool verify_encryption_marker(
+    const std::filesystem::path& directory, const SecretKey& key);
 
 }  // namespace db_hotpath

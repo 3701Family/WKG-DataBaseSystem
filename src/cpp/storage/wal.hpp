@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "storage/crypto.hpp"
+
 namespace db_hotpath {
 
 struct WalRecovery {
@@ -20,7 +22,9 @@ struct WalRecovery {
 
 // Read-only validation of the WAL.  Corruption raises INTERNAL_ERROR; an
 // incomplete trailing record is reported as torn_tail and is not applied.
-[[nodiscard]] WalRecovery scan_wal(const std::filesystem::path& directory);
+[[nodiscard]] WalRecovery scan_wal(
+    const std::filesystem::path& directory,
+    const SecretKey* encryption_key = nullptr);
 
 // Creates/resets the WAL header when needed and truncates a torn tail.  It is
 // called only after the recovered state was parsed successfully.
@@ -31,8 +35,10 @@ void finalize_wal(const std::filesystem::path& directory,
 // been written and fsync/FlushFileBuffers has completed successfully.
 void append_wal_state(const std::filesystem::path& directory,
                       std::uint64_t sequence,
-                      const std::vector<std::uint8_t>& state_payload);
+                      const std::vector<std::uint8_t>& state_payload,
+                      const SecretKey* encryption_key = nullptr);
 void append_wal_clean(const std::filesystem::path& directory,
-                      std::uint64_t sequence);
+                      std::uint64_t sequence,
+                      const SecretKey* encryption_key = nullptr);
 
 }  // namespace db_hotpath

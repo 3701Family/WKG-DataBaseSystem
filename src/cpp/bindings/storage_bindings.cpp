@@ -40,10 +40,6 @@ py::tuple ids_to_tuple(const std::vector<std::int64_t>& ids) {
 
 std::shared_ptr<Engine> python_engine_open(py::str path_object,
                                            py::object encryption_key_object) {
-    if (!encryption_key_object.is_none()) {
-        fail("INVALID_ARGUMENT",
-             "storage encryption is not supported by this build");
-    }
     Py_ssize_t length = 0;
     const char* data = PyUnicode_AsUTF8AndSize(path_object.ptr(), &length);
     if (data == nullptr) {
@@ -54,10 +50,39 @@ std::shared_ptr<Engine> python_engine_open(py::str path_object,
     if (path.find('\0') != std::string::npos) {
         fail("INVALID_ARGUMENT", "data_dir must not contain NUL characters");
     }
+    std::optional<SecretKey> key;
+    if (!encryption_key_object.is_none()) {
+        if (!PyBytes_Check(encryption_key_object.ptr())) {
+            fail("INVALID_ARGUMENT",
+                 "encryption_key must be exactly 32 bytes of bytes");
+        }
+        char* key_data = nullptr;
+        Py_ssize_t key_length = 0;
+        if (PyBytes_AsStringAndSize(encryption_key_object.ptr(), &key_data,
+                                    &key_length) != 0) {
+            PyErr_Clear();
+            fail("INVALID_ARGUMENT", "encryption_key is not valid bytes");
+        }
+        if (key_length !=
+            static_cast<Py_ssize_t>(kEncryptionKeyBytes)) {
+            fail("INVALID_ARGUMENT",
+                 "encryption_key must be exactly 32 bytes of bytes");
+        }
+        key.emplace(SecretKey::from_bytes(
+            reinterpret_cast<const std::uint8_t*>(key_data)));
+    }
     std::shared_ptr<Engine> engine;
-    {
+    try {
         py::gil_scoped_release release;
-        engine = Engine::open(path);
+        engine = Engine::open(path, key.has_value() ? &*key : nullptr);
+    } catch (...) {
+        if (key.has_value()) {
+            key->clear();
+        }
+        throw;
+    }
+    if (key.has_value()) {
+        key->clear();
     }
     return engine;
 }
